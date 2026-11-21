@@ -10,7 +10,7 @@ alerts, and capability actions.
 
 ## Installing
 
-Targets **net8.0**, so it runs on .NET 8 and later.
+Targets **net10.0**, so it runs on .NET 10 and later.
 
 ### Working inside the homeCore workspace
 
@@ -738,7 +738,7 @@ dotnet build --configuration Release
 dotnet test tests/HomeCore.PluginSdk.Tests.csproj
 ```
 
-The library targets net8.0; the test project targets the current runtime, so
+The library targets net10.0; the test project targets the current runtime, so
 `dotnet test` works on a machine that has only the latest .NET installed.
 
 `examples/DiscoveryPlugin.cs` demonstrates notices and both kinds of capability
