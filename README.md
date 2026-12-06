@@ -10,7 +10,7 @@ alerts, and capability actions.
 
 ## Installing
 
-Targets **net8.0**, so it runs on .NET 8 and later.
+Targets **net10.0**, so it runs on .NET 10 and later.
 
 ### Working inside the homeCore workspace
 
@@ -224,6 +224,76 @@ client.OnDisconnected += () =>
 A first `ConnectAsync` that can't reach the broker throws. Let it end the
 process with a non-zero code; homeCore restarts a plugin that exits, after a
 short backoff (2 seconds at first).
+
+## Connection health, diagnostics and command results
+
+Every heartbeat says who sent it, so homeCore can tell two copies of a plugin
+apart without a shell on the host:
+
+| Field | Meaning |
+|---|---|
+| `instance_id` | Random, chosen once per process start |
+| `pid` | The process id |
+| `connects` | Broker connections accepted since start (1 = never reconnected) |
+| `replaced` | Connections that ended within 5 s of being accepted — most likely another client with this id took its place |
+| `dropped_commands` | Commands the plugin received but could not handle |
+| `diagnostics` | Whatever your plugin puts there (below); left out when empty |
+
+**One connection per id.** `ConnectAsync` throws `DuplicatePluginException`
+if this process already has a connection with the same plugin id to the same
+broker (host and port), including when it is called twice on one client. Two
+clients with one id push each other off the broker every few seconds, and
+commands reaching the wrong one are lost. Clients on different brokers (tests
+that each start their own) can share an id. The id is free again once
+`StopAsync` or disposal is done, or when `ConnectAsync` fails without
+connecting.
+
+**Notices the SDK raises itself.** More than 3 replaced connections within 5
+minutes raises the error notice `connection_replaced` ("another connection
+keeps taking this plugin's place"); it clears after 5 minutes without one. A
+login the broker refuses while reconnecting raises the error notice
+`login_refused`, and the SDK keeps retrying, 2 s after the first refusal and
+doubling up to a minute apart; a successful connect clears it and resets the
+pace. A broker that is merely unreachable is retried as before. A refused first
+`ConnectAsync` throws, as before.
+
+**Diagnostics** are free-form facts for someone troubleshooting from a
+distance. homeCore passes them through unchanged and shows them on the
+plugin's page. They go out with the next heartbeat:
+
+```csharp
+client.SetDiagnostic("last_good_poll", DateTime.UtcNow.ToString("o"));
+client.SetDiagnostic("event_stream", "connected");
+client.SetDiagnostic("event_stream", null);                        // removes the key
+client.SetDiagnostics(new JsonObject { ["bridges_reachable"] = 2 }); // replaces the whole object
+```
+
+**Dropped commands.** Call `client.DroppedCommand()` wherever you throw a
+command away (a full queue, a device that isn't ready). The SDK counts one
+itself when an `OnCommand` handler throws; it logs the exception and carries on.
+
+**Command results.** Once you have acted on a command, you can say how it
+went. homeCore matches the result to the latest unconfirmed command to that
+device: `ok: false` marks the command failed and shows your message to the
+operator, `ok: true` confirms it even when no state changed. It is optional;
+a state update after the command confirms it too.
+
+```csharp
+client.OnCommand += async (deviceId, payload) =>
+{
+    try { await hub.SendAsync(deviceId, payload); }
+    catch (HubUnreachableException)
+    {
+        await client.PublishCommandResultAsync(deviceId, false,
+            code: "unreachable", message: "The hub did not answer.");
+        return;
+    }
+    await client.PublishCommandResultAsync(deviceId, true);
+};
+```
+
+It goes to `homecore/devices/{id}/cmd/result` as
+`{"ok": bool, "code"?: string, "message"?: string}`, QoS 1, not retained.
 
 ## Management: heartbeat, config, actions
 
@@ -595,6 +665,10 @@ the change, so the UI and the audit log can say so.
 | `ReconcileDevicesAsync(live)` | Unregister everything not in the live set |
 | `StopAsync()` | `OnStop`, every device offline, the plugin offline, disconnect |
 | `ApiAccess` / `WaitForApiAccessAsync(timeout)` | REST access homeCore granted, or null |
+| `PublishCommandResultAsync(deviceId, ok, code:, message:)` | How a command went, on `cmd/result` |
+| `DroppedCommand()` / `DroppedCommands` | Count a command you could not handle / the total |
+| `SetDiagnostic(key, value)` / `SetDiagnostics(obj)` / `Diagnostics` | The heartbeat's `diagnostics`; `null` removes a key |
+| `Connects` / `Replaced` | Accepted connections / ones another client took over |
 
 ### Events and handlers
 
@@ -738,7 +812,7 @@ dotnet build --configuration Release
 dotnet test tests/HomeCore.PluginSdk.Tests.csproj
 ```
 
-The library targets net8.0; the test project targets the current runtime, so
+The library targets net10.0; the test project targets the current runtime, so
 `dotnet test` works on a machine that has only the latest .NET installed.
 
 `examples/DiscoveryPlugin.cs` demonstrates notices and both kinds of capability

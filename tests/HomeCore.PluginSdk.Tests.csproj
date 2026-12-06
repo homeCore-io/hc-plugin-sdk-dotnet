@@ -1,11 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <!-- The library targets net8.0 for broad compatibility; the tests run on
-         the current runtime. A net10.0 test project can reference a net8.0
-         library, and this way `dotnet test` works on a machine that has only
+    <!-- The library targets net10.0, the oldest supported LTS, for broad
+         compatibility; the tests run on the current runtime. A net11.0 test
+         project can reference a net10.0 library, and this way `dotnet test` works on a machine that has only
          the current runtime installed. -->
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>

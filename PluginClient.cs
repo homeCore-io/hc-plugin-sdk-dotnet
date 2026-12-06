@@ -1,6 +1,6 @@
-// HomeCore Plugin SDK for .NET
+// homeCore Plugin SDK for .NET
 //
-// Provides PluginClient for connecting to the HomeCore MQTT broker,
+// Provides PluginClient for connecting to the homeCore MQTT broker,
 // publishing device state, registering devices, and handling commands.
 //
 // Usage:
@@ -21,6 +21,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using MQTTnet;
+using MQTTnet.Adapter;
 using MQTTnet.Client;
 using MQTTnet.Protocol;
 
@@ -139,7 +140,7 @@ public delegate Task StateHandler(string deviceId, JsonElement state);
 public delegate Task<bool> SetConfigHandler(JsonElement config);
 
 /// <summary>
-/// Connected HomeCore plugin client.
+/// Connected homeCore plugin client.
 /// Publishes device state, registers devices, subscribes to commands,
 /// and optionally runs the management protocol (heartbeat + remote config).
 /// </summary>
@@ -184,7 +185,7 @@ public sealed class PluginClient : IAsyncDisposable
     private LogLevel _logForwardMinLevel = LogLevel.Information;
 
     /// <summary>This SDK's version, reported in every heartbeat.</summary>
-    public const string SdkVersion = "0.4.6";
+    public const string SdkVersion = "0.4.7";
 
     /// <summary>
     /// The wire protocol this SDK speaks, which is core's hc-types version.
@@ -222,6 +223,19 @@ public sealed class PluginClient : IAsyncDisposable
 
     /// <summary>The longest wait between reconnect attempts.</summary>
     internal TimeSpan ReconnectDelayMax { get; set; } = TimeSpan.FromSeconds(30);
+
+    // Connects, replaced connections and a refused login, for the heartbeat
+    // and the connection notices. While the broker refuses the login the
+    // reconnect wait is ConnectionHealth.RefusedBackoff: 2 s doubling to a
+    // minute, as the Rust SDK does.
+    private readonly ConnectionHealth _connection;
+    // The LiveIds key (id@host:port) this client holds, while it holds one.
+    private string? _claimKey;
+    private long _droppedCommands;
+    // Free-form, plugin-specific facts for whoever is troubleshooting, sent on
+    // every heartbeat. See SetDiagnostic.
+    private JsonObject _diagnostics = new();
+    private readonly object _diagnosticsLock = new();
 
     /// <summary>Heartbeat loops running now. One once management is enabled.</summary>
     internal int HeartbeatLoops => Volatile.Read(ref _heartbeatLoops);
@@ -341,6 +355,7 @@ public sealed class PluginClient : IAsyncDisposable
             if (_mgmt is not null && _mqtt.IsConnected)
                 _ = PublishHeartbeatAsync();
         });
+        _connection = new ConnectionHealth(Notices);
 
         _mqtt.ApplicationMessageReceivedAsync += HandleMessageAsync;
         _mqtt.DisconnectedAsync += HandleDisconnectedAsync;
@@ -348,13 +363,50 @@ public sealed class PluginClient : IAsyncDisposable
 
     // ── Connection ────────────────────────────────────────────────────────
 
-    /// <summary>Connect to the HomeCore MQTT broker.</summary>
+    /// <summary>Connect to the homeCore MQTT broker.</summary>
     /// <remarks>
     /// Throws when the broker can't be reached. Once connected, a lost
     /// connection is reconnected on its own: <see cref="OnDisconnected"/>
     /// fires, then <see cref="OnConnected"/> again once the SDK is back.
+    /// Throws <see cref="DuplicatePluginException"/> when this process already
+    /// has a connection with this plugin id to the same broker (host and
+    /// port), this client's own included: two clients with one id knock each
+    /// other off the broker every few seconds. Clients on different brokers
+    /// can share an id. The id is free again once <see cref="StopAsync"/> or
+    /// disposal is done.
     /// </remarks>
     public async Task ConnectAsync(CancellationToken ct = default)
+    {
+        var key = LiveIds.Claim(
+            _options.PluginId, _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
+        Interlocked.Exchange(ref _claimKey, key);
+        try
+        {
+            await ConnectOnceAsync(ct);
+        }
+        catch (MqttConnectingFailedException ex) when (ConnectionHealth.IsLoginRefused(ex))
+        {
+            _connection.LoginRefused(ex.ResultCode.ToString());
+            ReleaseId();
+            throw;
+        }
+        catch
+        {
+            // Not connected: free the id so the caller can try again. A
+            // failure after connecting (in OnConnected, say) leaves the
+            // connection up, and it keeps the id.
+            if (!_mqtt.IsConnected) ReleaseId();
+            throw;
+        }
+    }
+
+    private void ReleaseId()
+    {
+        if (Interlocked.Exchange(ref _claimKey, null) is { } key)
+            LiveIds.Release(key);
+    }
+
+    private async Task ConnectOnceAsync(CancellationToken ct)
     {
         Supervised.Watch(_options.PluginId, _logger);
         WatchStopSignals();
@@ -370,8 +422,9 @@ public sealed class PluginClient : IAsyncDisposable
 
         var mqttOptions = builder.Build();
         await _mqtt.ConnectAsync(mqttOptions, ct);
+        _connection.Connected();
         _mqttOptions = mqttOptions;
-        _logger.LogInformation("Connected to HomeCore broker at {Host}:{Port}",
+        _logger.LogInformation("Connected to homeCore broker at {Host}:{Port}",
             _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
         await AfterConnectAsync(ct);
     }
@@ -451,6 +504,102 @@ public sealed class PluginClient : IAsyncDisposable
             online ? "online" : "offline",
             retain: true);
 
+    // ── Command Results ───────────────────────────────────────────────────
+
+    /// <summary>
+    /// Say how a command to <paramref name="deviceId"/> went, once you have
+    /// acted on it.
+    /// </summary>
+    /// <remarks>
+    /// Publishes <c>{"ok", "code"?, "message"?}</c> to
+    /// <c>homecore/devices/{deviceId}/cmd/result</c> (QoS 1, not retained).
+    /// homeCore matches it to the latest unconfirmed command to that device:
+    /// <c>ok: false</c> marks the command failed, with
+    /// <paramref name="message"/> shown to the operator; <c>ok: true</c>
+    /// confirms it even when the device's state did not change. Optional — a
+    /// state update after the command also confirms it.
+    /// </remarks>
+    /// <param name="deviceId">The device the command was for.</param>
+    /// <param name="ok">Whether the command was carried out.</param>
+    /// <param name="code">Short machine-readable reason, e.g. <c>unreachable</c>.</param>
+    /// <param name="message">Plain-language explanation for the operator.</param>
+    public Task PublishCommandResultAsync(
+        string deviceId, bool ok, string? code = null, string? message = null)
+    {
+        var result = new JsonObject { ["ok"] = ok };
+        if (code is not null) result["code"] = code;
+        if (message is not null) result["message"] = message;
+        return PublishRawAsync($"homecore/devices/{deviceId}/cmd/result", result.ToJsonString(), retain: false);
+    }
+
+    // ── Connection Health ─────────────────────────────────────────────────
+
+    /// <summary>
+    /// Count a command this plugin received but could not queue or handle.
+    /// </summary>
+    /// <remarks>
+    /// Call it wherever a command is thrown away — a full queue, a device
+    /// that isn't ready — so the heartbeat's <c>dropped_commands</c> tells the
+    /// operator commands are being lost. The SDK calls it itself when an
+    /// <see cref="OnCommand"/> handler throws.
+    /// </remarks>
+    /// <returns>The new total.</returns>
+    public long DroppedCommand() => Interlocked.Increment(ref _droppedCommands);
+
+    /// <summary>Commands dropped since the process started.</summary>
+    public long DroppedCommands => Interlocked.Read(ref _droppedCommands);
+
+    /// <summary>
+    /// Random, chosen once per process start and sent on every heartbeat as
+    /// <c>instance_id</c>: two values for one plugin id mean two processes.
+    /// </summary>
+    public static string InstanceId => ConnectionHealth.InstanceId;
+
+    /// <summary>Accepted broker connections since start (1 = never reconnected).</summary>
+    public long Connects => _connection.Connects;
+
+    /// <summary>
+    /// Connections that ended within 5 s of being accepted — most likely
+    /// knocked off by another client using this plugin's id.
+    /// </summary>
+    public long Replaced => _connection.Replaced;
+
+    /// <summary>
+    /// Set one entry of the heartbeat's <c>diagnostics</c>; <c>null</c>
+    /// removes it.
+    /// </summary>
+    /// <remarks>
+    /// Free-form, plugin-specific facts that help someone troubleshoot from a
+    /// distance: when the plugin last heard from its hub, whether its event
+    /// stream is up. homeCore passes them through unchanged and shows them on
+    /// the plugin's page. They go out with the next heartbeat. Strings,
+    /// numbers and booleans convert to <see cref="JsonNode"/> implicitly.
+    /// </remarks>
+    public void SetDiagnostic(string key, JsonNode? value)
+    {
+        lock (_diagnosticsLock)
+        {
+            if (value is null) _diagnostics.Remove(key);
+            else _diagnostics[key] = value.DeepClone();
+        }
+    }
+
+    /// <summary>Replace the whole <c>diagnostics</c> object.</summary>
+    public void SetDiagnostics(JsonObject diagnostics)
+    {
+        var copy = (JsonObject)diagnostics.DeepClone();
+        lock (_diagnosticsLock) _diagnostics = copy;
+    }
+
+    /// <summary>A copy of what the next heartbeat will carry as <c>diagnostics</c>.</summary>
+    public JsonObject Diagnostics
+    {
+        get
+        {
+            lock (_diagnosticsLock) return (JsonObject)_diagnostics.DeepClone();
+        }
+    }
+
     // ── Plugin Status ─────────────────────────────────────────────────────
 
     /// <summary>Publish plugin status: "active", "degraded", or "offline" (retained).</summary>
@@ -528,7 +677,7 @@ public sealed class PluginClient : IAsyncDisposable
         await TrackDeviceAsync(deviceId);
     }
 
-    /// <summary>Register a device by type name (HomeCore resolves capabilities from catalog).</summary>
+    /// <summary>Register a device by type name (homeCore resolves capabilities from catalog).</summary>
     public async Task RegisterDeviceTypedAsync(
         string deviceId, string name, string deviceType, string? area = null)
     {
@@ -854,6 +1003,7 @@ public sealed class PluginClient : IAsyncDisposable
         _logger.LogInformation("Plugin {PluginId} stopping; {Count} device(s) offline", PluginId, ids.Count);
         if (_mqtt.IsConnected)
             await Quietly(_mqtt.DisconnectAsync());
+        ReleaseId();
         _stopped.TrySetResult();
     }
 
@@ -898,9 +1048,16 @@ public sealed class PluginClient : IAsyncDisposable
         foreach (var registration in _signals)
             registration.Dispose();
         _heartbeatCts?.Cancel();
-        if (_mqtt.IsConnected)
-            await _mqtt.DisconnectAsync();
-        _mqtt.Dispose();
+        try
+        {
+            if (_mqtt.IsConnected)
+                await _mqtt.DisconnectAsync();
+            _mqtt.Dispose();
+        }
+        finally
+        {
+            ReleaseId();
+        }
     }
 
     // ── Internal: Reconnecting ────────────────────────────────────────────
@@ -911,7 +1068,12 @@ public sealed class PluginClient : IAsyncDisposable
         // ClientWasConnected false: the loop is already handling it.
         if (!e.ClientWasConnected || _closing || _mqttOptions is null)
             return Task.CompletedTask;
-        _logger.LogWarning("Lost the connection to the HomeCore broker ({Reason}); reconnecting",
+        if (_connection.Disconnected())
+            _logger.LogWarning(
+                "Disconnected within {Seconds}s of connecting: another client with the id {PluginId} " +
+                "may be taking this one's place",
+                ConnectionHealth.ReplacedWithin.TotalSeconds, PluginId);
+        _logger.LogWarning("Lost the connection to the homeCore broker ({Reason}); reconnecting",
             e.Reason);
         StartReconnecting();
         return Task.CompletedTask;
@@ -944,8 +1106,25 @@ public sealed class PluginClient : IAsyncDisposable
             try
             {
                 await _mqtt.ConnectAsync(_mqttOptions!);
+                if (_closing)
+                {
+                    // StopAsync ran while this attempt was in flight: it has
+                    // said goodbye and given the id back, and nobody wants
+                    // this connection. Close it rather than come back to life.
+                    await Quietly(_mqtt.DisconnectAsync());
+                    break;
+                }
+                _connection.Connected();
                 connected = true;
                 break;
+            }
+            catch (MqttConnectingFailedException ex) when (ConnectionHealth.IsLoginRefused(ex))
+            {
+                // The broker answered and said no. Keep trying, slowly: 2 s
+                // doubling to a minute, until a login is accepted.
+                delay = _connection.LoginRefused(ex.ResultCode.ToString());
+                _logger.LogError("The broker refused the login ({Code}); trying again in {Delay}s",
+                    ex.ResultCode, delay.TotalSeconds);
             }
             catch (Exception ex)
             {
@@ -955,9 +1134,11 @@ public sealed class PluginClient : IAsyncDisposable
             }
         }
         Interlocked.Exchange(ref _reconnecting, 0);
-        if (!connected) return;
+        // Stopping began just after the connect: StopAsync saw the connection
+        // and closes it; there is nothing to subscribe or announce.
+        if (!connected || _closing) return;
 
-        _logger.LogInformation("Reconnected to HomeCore broker at {Host}:{Port}",
+        _logger.LogInformation("Reconnected to homeCore broker at {Host}:{Port}",
             _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
         try
         {
@@ -1004,14 +1185,7 @@ public sealed class PluginClient : IAsyncDisposable
                 payload = JsonDocument.Parse($"{{\"raw\":\"{Escape(raw)}\"}}").RootElement;
             }
 
-            if (OnCommand is not null)
-            {
-                try { await OnCommand.Invoke(deviceId, payload); }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Command handler failed for {DeviceId}", deviceId);
-                }
-            }
+            await DispatchCommandAsync(deviceId, payload);
             return;
         }
 
@@ -1057,6 +1231,22 @@ public sealed class PluginClient : IAsyncDisposable
             {
                 _logger.LogWarning(ex, "Management command handling failed");
             }
+        }
+    }
+
+    /// <summary>
+    /// Hand a command to <see cref="OnCommand"/>. A handler that throws is
+    /// logged and the command counted as dropped.
+    /// </summary>
+    internal async Task DispatchCommandAsync(string deviceId, JsonElement payload)
+    {
+        if (OnCommand is null) return;
+        try { await OnCommand.Invoke(deviceId, payload); }
+        catch (Exception ex)
+        {
+            var total = DroppedCommand();
+            _logger.LogWarning(ex, "Command handler failed for {DeviceId}; command dropped ({Total} dropped so far)",
+                deviceId, total);
         }
     }
 
@@ -1400,6 +1590,8 @@ public sealed class PluginClient : IAsyncDisposable
     internal async Task PublishHeartbeatAsync()
     {
         if (_mgmt is null) return;
+        // Let a quiet spell clear connection_replaced before it is reported.
+        _connection.Tick();
         var deviceCount = _devices.Count;
 
         var payload = new JsonObject
@@ -1413,7 +1605,17 @@ public sealed class PluginClient : IAsyncDisposable
             // Full current set every beat. Core replaces rather than merges, so
             // a cleared condition disappears on its own and nothing expires.
             ["notices"] = Notices.ToWire(),
+            // Who this is, so two copies of one plugin can be told apart.
+            ["instance_id"] = ConnectionHealth.InstanceId,
+            ["pid"] = Environment.ProcessId,
+            ["connects"] = _connection.Connects,
+            ["replaced"] = _connection.Replaced,
+            ["dropped_commands"] = DroppedCommands,
         };
+        // Left out when there is nothing to say, as the Rust SDK does.
+        var diagnostics = Diagnostics;
+        if (diagnostics.Count > 0)
+            payload["diagnostics"] = diagnostics;
         await PublishAsync($"homecore/plugins/{PluginId}/heartbeat", payload, retain: false);
     }
 
