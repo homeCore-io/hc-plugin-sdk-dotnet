@@ -237,21 +237,24 @@ apart without a shell on the host:
 | `connects` | Broker connections accepted since start (1 = never reconnected) |
 | `replaced` | Connections that ended within 5 s of being accepted — most likely another client with this id took its place |
 | `dropped_commands` | Commands the plugin received but could not handle |
-| `diagnostics` | Whatever your plugin puts there (below) |
+| `diagnostics` | Whatever your plugin puts there (below); left out when empty |
 
 **One connection per id.** `ConnectAsync` throws `DuplicatePluginException`
-if this process already has a connection with the same plugin id, including
-when it is called twice on one client. Two clients with one id push each
-other off the broker every few seconds, and commands reaching the wrong one
-are lost. The id is free again once `StopAsync` or disposal is done, or when
-`ConnectAsync` fails without connecting.
+if this process already has a connection with the same plugin id to the same
+broker (host and port), including when it is called twice on one client. Two
+clients with one id push each other off the broker every few seconds, and
+commands reaching the wrong one are lost. Clients on different brokers (tests
+that each start their own) can share an id. The id is free again once
+`StopAsync` or disposal is done, or when `ConnectAsync` fails without
+connecting.
 
 **Notices the SDK raises itself.** More than 3 replaced connections within 5
 minutes raises the error notice `connection_replaced` ("another connection
 keeps taking this plugin's place"); it clears after 5 minutes without one. A
 login the broker refuses while reconnecting raises the error notice
-`login_refused`, and the SDK keeps retrying every 30 seconds instead of
-backing off from 1 second; a successful connect clears it. A refused first
+`login_refused`, and the SDK keeps retrying, 2 s after the first refusal and
+doubling up to a minute apart; a successful connect clears it and resets the
+pace. A broker that is merely unreachable is retried as before. A refused first
 `ConnectAsync` throws, as before.
 
 **Diagnostics** are free-form facts for someone troubleshooting from a

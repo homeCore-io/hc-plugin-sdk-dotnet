@@ -224,17 +224,13 @@ public sealed class PluginClient : IAsyncDisposable
     /// <summary>The longest wait between reconnect attempts.</summary>
     internal TimeSpan ReconnectDelayMax { get; set; } = TimeSpan.FromSeconds(30);
 
-    /// <summary>
-    /// The reconnect wait while the broker refuses the login: keep trying, but
-    /// not every second against a broker that will keep saying no.
-    /// </summary>
-    internal TimeSpan RefusedReconnectDelay { get; set; } = TimeSpan.FromSeconds(30);
-
     // Connects, replaced connections and a refused login, for the heartbeat
-    // and the connection notices.
+    // and the connection notices. While the broker refuses the login the
+    // reconnect wait is ConnectionHealth.RefusedBackoff: 2 s doubling to a
+    // minute, as the Rust SDK does.
     private readonly ConnectionHealth _connection;
-    // 1 while this client holds its plugin id in LiveIds.
-    private int _claimed;
+    // The LiveIds key (id@host:port) this client holds, while it holds one.
+    private string? _claimKey;
     private long _droppedCommands;
     // Free-form, plugin-specific facts for whoever is troubleshooting, sent on
     // every heartbeat. See SetDiagnostic.
@@ -373,19 +369,22 @@ public sealed class PluginClient : IAsyncDisposable
     /// connection is reconnected on its own: <see cref="OnDisconnected"/>
     /// fires, then <see cref="OnConnected"/> again once the SDK is back.
     /// Throws <see cref="DuplicatePluginException"/> when this process already
-    /// has a connection with this plugin id, this client's own included: two
-    /// clients with one id knock each other off the broker every few seconds.
-    /// The id is free again once <see cref="StopAsync"/> or disposal is done.
+    /// has a connection with this plugin id to the same broker (host and
+    /// port), this client's own included: two clients with one id knock each
+    /// other off the broker every few seconds. Clients on different brokers
+    /// can share an id. The id is free again once <see cref="StopAsync"/> or
+    /// disposal is done.
     /// </remarks>
     public async Task ConnectAsync(CancellationToken ct = default)
     {
-        LiveIds.Claim(_options.PluginId);
-        Interlocked.Exchange(ref _claimed, 1);
+        var key = LiveIds.Claim(
+            _options.PluginId, _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
+        Interlocked.Exchange(ref _claimKey, key);
         try
         {
             await ConnectOnceAsync(ct);
         }
-        catch (MqttConnectingFailedException ex)
+        catch (MqttConnectingFailedException ex) when (ConnectionHealth.IsLoginRefused(ex))
         {
             _connection.LoginRefused(ex.ResultCode.ToString());
             ReleaseId();
@@ -403,8 +402,8 @@ public sealed class PluginClient : IAsyncDisposable
 
     private void ReleaseId()
     {
-        if (Interlocked.Exchange(ref _claimed, 0) == 1)
-            LiveIds.Release(_options.PluginId);
+        if (Interlocked.Exchange(ref _claimKey, null) is { } key)
+            LiveIds.Release(key);
     }
 
     private async Task ConnectOnceAsync(CancellationToken ct)
@@ -1107,15 +1106,23 @@ public sealed class PluginClient : IAsyncDisposable
             try
             {
                 await _mqtt.ConnectAsync(_mqttOptions!);
+                if (_closing)
+                {
+                    // StopAsync ran while this attempt was in flight: it has
+                    // said goodbye and given the id back, and nobody wants
+                    // this connection. Close it rather than come back to life.
+                    await Quietly(_mqtt.DisconnectAsync());
+                    break;
+                }
                 _connection.Connected();
                 connected = true;
                 break;
             }
-            catch (MqttConnectingFailedException ex)
+            catch (MqttConnectingFailedException ex) when (ConnectionHealth.IsLoginRefused(ex))
             {
-                // The broker answered and said no. Keep trying, slowly.
-                _connection.LoginRefused(ex.ResultCode.ToString());
-                delay = delay < RefusedReconnectDelay ? RefusedReconnectDelay : delay;
+                // The broker answered and said no. Keep trying, slowly: 2 s
+                // doubling to a minute, until a login is accepted.
+                delay = _connection.LoginRefused(ex.ResultCode.ToString());
                 _logger.LogError("The broker refused the login ({Code}); trying again in {Delay}s",
                     ex.ResultCode, delay.TotalSeconds);
             }
@@ -1127,7 +1134,9 @@ public sealed class PluginClient : IAsyncDisposable
             }
         }
         Interlocked.Exchange(ref _reconnecting, 0);
-        if (!connected) return;
+        // Stopping began just after the connect: StopAsync saw the connection
+        // and closes it; there is nothing to subscribe or announce.
+        if (!connected || _closing) return;
 
         _logger.LogInformation("Reconnected to homeCore broker at {Host}:{Port}",
             _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
@@ -1602,8 +1611,11 @@ public sealed class PluginClient : IAsyncDisposable
             ["connects"] = _connection.Connects,
             ["replaced"] = _connection.Replaced,
             ["dropped_commands"] = DroppedCommands,
-            ["diagnostics"] = Diagnostics,
         };
+        // Left out when there is nothing to say, as the Rust SDK does.
+        var diagnostics = Diagnostics;
+        if (diagnostics.Count > 0)
+            payload["diagnostics"] = diagnostics;
         await PublishAsync($"homecore/plugins/{PluginId}/heartbeat", payload, retain: false);
     }
 

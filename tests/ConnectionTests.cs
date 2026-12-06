@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using HomeCore.PluginSdk;
 using MQTTnet;
+using MQTTnet.Adapter;
 using MQTTnet.Client;
 using MQTTnet.Server;
 using Xunit;
@@ -81,14 +82,15 @@ public class ConnectionTests
 
             var ex = await Assert.ThrowsAsync<DuplicatePluginException>(() => second.ConnectAsync());
             Assert.Equal("plugin.dup_test", ex.PluginId);
-            Assert.Contains("already connected from this process", ex.Message);
+            Assert.Contains($"already connected to the broker at 127.0.0.1:{port} from this process", ex.Message);
+            Assert.Equal($"127.0.0.1:{port}", ex.Broker);
             // The same client twice is refused too.
             await Assert.ThrowsAsync<DuplicatePluginException>(() => first.ConnectAsync());
             // Refusing the second must not have freed the first's claim.
-            Assert.True(LiveIds.IsLive("plugin.dup_test"));
+            Assert.True(LiveIds.IsLive("plugin.dup_test", "127.0.0.1", port));
 
             await first.StopAsync();
-            Assert.False(LiveIds.IsLive("plugin.dup_test"));
+            Assert.False(LiveIds.IsLive("plugin.dup_test", "127.0.0.1", port));
             await second.ConnectAsync();
             Assert.Equal(1, second.Connects);
         }
@@ -100,11 +102,101 @@ public class ConnectionTests
     }
 
     [Fact]
+    public async Task TheSameIdOnTwoBrokersConnectsInParallel()
+    {
+        // Keyed id@host:port, as the Rust SDK does.
+        var portA = FreePort();
+        var portB = FreePort();
+        var brokerA = await StartBrokerAsync(portA);
+        var brokerB = await StartBrokerAsync(portB);
+        try
+        {
+            await using var a = Client("plugin.two_brokers_test", portA);
+            await using var b = Client("plugin.two_brokers_test", portB);
+            await a.ConnectAsync();
+            await b.ConnectAsync(); // no DuplicatePluginException
+            Assert.True(LiveIds.IsLive("plugin.two_brokers_test", "127.0.0.1", portA));
+            Assert.True(LiveIds.IsLive("plugin.two_brokers_test", "127.0.0.1", portB));
+            await a.StopAsync();
+            Assert.False(LiveIds.IsLive("plugin.two_brokers_test", "127.0.0.1", portA));
+            Assert.True(LiveIds.IsLive("plugin.two_brokers_test", "127.0.0.1", portB));
+            await b.StopAsync();
+        }
+        finally
+        {
+            await brokerA.StopAsync();
+            brokerA.Dispose();
+            await brokerB.StopAsync();
+            brokerB.Dispose();
+        }
+    }
+
+    [Fact]
     public async Task AFailedConnectFreesTheId()
     {
-        await using var c = Client("plugin.unreachable_test", FreePort()); // nothing listening
+        var port = FreePort();
+        await using var c = Client("plugin.unreachable_test", port); // nothing listening
         await Assert.ThrowsAnyAsync<Exception>(() => c.ConnectAsync());
-        Assert.False(LiveIds.IsLive("plugin.unreachable_test"));
+        Assert.False(LiveIds.IsLive("plugin.unreachable_test", "127.0.0.1", port));
+    }
+
+    [Fact]
+    public async Task AReconnectThatLandsAfterStopIsClosedNotKept()
+    {
+        // The reconnect loop's connect is in flight (the broker holds its
+        // CONNACK) when StopAsync runs and gives the id back. When the CONNACK
+        // arrives the client must close that connection, not come back to
+        // life holding a connection nobody owns.
+        const string id = "plugin.late_connect_test";
+        var port = FreePort();
+        var broker = await StartBrokerAsync(port);
+        var plugin = Client(id, port);
+        var holding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pluginConnects = 0;
+        broker.ValidatingConnectionAsync += async e =>
+        {
+            if (e.ClientId != id || e.UserName == "intruder") return;
+            // The first connect goes straight through; the reconnect waits.
+            if (Interlocked.Increment(ref pluginConnects) < 2) return;
+            holding.TrySetResult();
+            await released.Task;
+        };
+        try
+        {
+            await plugin.ConnectAsync();
+            // Push the plugin off so it starts reconnecting.
+            using var intruder = new MqttFactory().CreateMqttClient();
+            await intruder.ConnectAsync(new MqttClientOptionsBuilder()
+                .WithTcpServer("127.0.0.1", port)
+                .WithClientId(id)
+                .WithCredentials("intruder", "x")
+                .Build());
+            await holding.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            await plugin.StopAsync();
+            Assert.False(LiveIds.IsLive(id, "127.0.0.1", port));
+            released.TrySetResult();
+
+            // The late connection takes the session from the intruder and is
+            // then closed by the plugin: nobody with the id is left.
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while ((await broker.GetClientsAsync()).Any(c => c.Id == id))
+            {
+                if (DateTime.UtcNow > deadline)
+                    throw new TimeoutException("the late connection being closed");
+                await Task.Delay(20);
+            }
+            Assert.Equal(1, plugin.Connects);
+            Assert.False(LiveIds.IsLive(id, "127.0.0.1", port));
+        }
+        finally
+        {
+            released.TrySetResult();
+            await plugin.DisposeAsync();
+            await broker.StopAsync();
+            broker.Dispose();
+        }
     }
 
     // ── replaced connections ─────────────────────────────────────────────
@@ -199,6 +291,69 @@ public class ConnectionTests
     }
 
     [Fact]
+    public void TheReplacedNoticeIsRaisedOnceWhileItHolds()
+    {
+        // Not again, with a new count, on every replaced connection: each
+        // change pushes an extra heartbeat.
+        var clock = new Clock();
+        var changes = 0;
+        var notices = new PluginNotices(() => changes++);
+        var h = new ConnectionHealth(notices, () => clock.Now);
+        void ReplacedOnce()
+        {
+            h.Connected();
+            clock.Now += TimeSpan.FromSeconds(1);
+            h.Disconnected();
+        }
+        for (var i = 0; i < 8; i++) ReplacedOnce();
+        Assert.Equal(1, changes);
+        Assert.True(notices.Has(ConnectionHealth.ReplacedCode));
+
+        clock.Now += ConnectionHealth.QuietClear + TimeSpan.FromSeconds(1);
+        h.Tick();
+        Assert.False(notices.Has(ConnectionHealth.ReplacedCode));
+        Assert.Equal(2, changes);
+        for (var i = 0; i < 4; i++) ReplacedOnce();
+        Assert.True(notices.Has(ConnectionHealth.ReplacedCode));
+        Assert.Equal(3, changes);
+    }
+
+    [Fact]
+    public void RefusedLoginsBackOffLikeTheRustSdk()
+    {
+        // 2 s doubling to a minute, reset by an accepted connect.
+        var h = new ConnectionHealth(new PluginNotices());
+        var waits = Enumerable.Range(0, 8).Select(_ => (int)h.LoginRefused("x").TotalSeconds).ToArray();
+        Assert.Equal(new[] { 2, 4, 8, 16, 32, 60, 60, 60 }, waits);
+        h.Connected();
+        Assert.Equal(TimeSpan.FromSeconds(2), h.LoginRefused("x"));
+    }
+
+    [Theory]
+    [InlineData(MqttClientConnectResultCode.BadUserNameOrPassword, true)]
+    [InlineData(MqttClientConnectResultCode.NotAuthorized, true)]
+    [InlineData(MqttClientConnectResultCode.ClientIdentifierNotValid, true)]
+    [InlineData(MqttClientConnectResultCode.UnspecifiedError, false)]
+    [InlineData(MqttClientConnectResultCode.ServerUnavailable, false)]
+    [InlineData(MqttClientConnectResultCode.Success, false)]
+    public void OnlyARefusingCodeIsARefusedLogin(MqttClientConnectResultCode code, bool refused)
+    {
+        Assert.Equal(refused, ConnectionHealth.IsLoginRefused(code));
+    }
+
+    [Fact]
+    public void AFailedConnackExchangeIsNotARefusedLogin()
+    {
+        // MQTTnet throws MqttConnectingFailedException without a result when
+        // the CONNECT/CONNACK exchange itself fails.
+        var noResult = new MqttConnectingFailedException(
+            "Error while authenticating.", new TimeoutException(), null!);
+        Assert.False(ConnectionHealth.IsLoginRefused(noResult));
+        var accepted = new MqttConnectingFailedException("x", null!, new MqttClientConnectResult());
+        Assert.False(ConnectionHealth.IsLoginRefused(accepted));
+    }
+
+    [Fact]
     public void ARefusedLoginRaisesANoticeThatAConnectClears()
     {
         var notices = new PluginNotices();
@@ -239,6 +394,22 @@ public class ConnectionTests
         Assert.Equal(0, hb["replaced"]!.GetValue<long>());
         Assert.Equal(1, hb["dropped_commands"]!.GetValue<long>());
         Assert.Equal("""{"last_poll":"2026-12-05T10:00:00Z"}""", hb["diagnostics"]!.ToJsonString());
+    }
+
+    [Fact]
+    public async Task EmptyDiagnosticsAreLeftOutOfTheHeartbeat()
+    {
+        // As the Rust SDK does: no diagnostics, no field.
+        var c = Client("plugin.no_diag_test");
+        var published = new List<string>();
+        c.PublishSink = (_, p, _) => { published.Add(p); return Task.CompletedTask; };
+        SetMgmt(c, new ManagementOptions());
+        await c.PublishHeartbeatAsync();
+        c.SetDiagnostic("a", 1);
+        c.SetDiagnostic("a", null);
+        await c.PublishHeartbeatAsync();
+        Assert.Equal(2, published.Count);
+        Assert.All(published, p => Assert.False(JsonNode.Parse(p)!.AsObject().ContainsKey("diagnostics")));
     }
 
     [Fact]
