@@ -564,6 +564,16 @@ await client.SubscribeStateAsync("sensor.hallway_temp");
 client.OnState = async (deviceId, state) => await RecomputeAsync(deviceId, state);
 ```
 
+A state the broker delivers because you (re)subscribed — at start or after a
+reconnect — is its retained copy, and can be hours old. If freshness matters,
+set `OnStateWithRetain` instead; its third argument is `true` for that
+retained copy and `false` for a live report:
+
+```csharp
+client.OnStateWithRetain = async (deviceId, state, retain) =>
+    await RecomputeAsync(deviceId, state, isNewReading: !retain);
+```
+
 This needs a broader broker ACL than a normal plugin:
 `allow_sub = ["homecore/devices/+/state"]`.
 
@@ -680,6 +690,7 @@ the change, so the UI and the audit log can say so.
 | `OnAction` | A capability action; `ctx` is non-null only when streaming |
 | `OnActionWithCaller` | The same, with the `Caller`; used in place of `OnAction` when set |
 | `OnState` | A device you subscribed to changed |
+| `OnStateWithRetain` | The same, and whether it was the broker's retained copy; used in place of `OnState` when set |
 | `OnSetConfig` | A structured config write |
 | `OnApiAccess` | homeCore sent REST access (every start) |
 | `OnStop` | Stopping. Leave what you control safe; 1 second |
