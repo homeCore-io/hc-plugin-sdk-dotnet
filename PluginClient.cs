@@ -128,6 +128,20 @@ public delegate Task ApiAccessHandler(string url, string key, IReadOnlyList<stri
 public delegate Task StateHandler(string deviceId, JsonElement state);
 
 /// <summary>
+/// Handles a state update for a device this plugin does not own, and says
+/// whether it was the broker's retained copy.
+/// </summary>
+/// <param name="deviceId">The device whose state this is.</param>
+/// <param name="state">The state as the owning plugin published it.</param>
+/// <param name="retain">
+/// True when the broker delivered the state it had stored, because this plugin
+/// (re)subscribed — at start or after a reconnect — rather than because the
+/// device has just reported. A retained state can be hours old. False for a
+/// live report.
+/// </param>
+public delegate Task RetainedStateHandler(string deviceId, JsonElement state, bool retain);
+
+/// <summary>
 /// Handles a structured <c>set_config</c> payload.
 /// </summary>
 /// <remarks>
@@ -309,6 +323,18 @@ public sealed class PluginClient : IAsyncDisposable
     /// Only for cross-device consumers.
     /// </summary>
     public StateHandler? OnState { get; set; }
+
+    /// <summary>
+    /// <see cref="OnState"/>, also told whether the state was the broker's
+    /// retained copy. Used in place of <see cref="OnState"/> when set.
+    /// </summary>
+    /// <remarks>
+    /// After a subscribe or a reconnect the broker hands over the last state
+    /// it stored, which can be hours old: a consumer that judges how fresh a
+    /// reading is should not take that delivery as a new report. See
+    /// <see cref="RetainedStateHandler"/>.
+    /// </remarks>
+    public RetainedStateHandler? OnStateWithRetain { get; set; }
 
     /// <summary>Accepts a structured config write. See <see cref="SetConfigHandler"/>.</summary>
     public SetConfigHandler? OnSetConfig { get; set; }
@@ -831,7 +857,8 @@ public sealed class PluginClient : IAsyncDisposable
     /// </summary>
     /// <remarks>
     /// For cross-device consumers — a thermostat reading sensors that belong to
-    /// other plugins. Updates arrive on <see cref="OnState"/>. The broker ACL
+    /// other plugins. Updates arrive on <see cref="OnState"/>, or on
+    /// <see cref="OnStateWithRetain"/> with the MQTT retain flag. The broker ACL
     /// has to allow it: such a plugin needs
     /// <c>allow_sub = ["homecore/devices/+/state"]</c>, broader than a typical
     /// plugin's.
@@ -1195,12 +1222,15 @@ public sealed class PluginClient : IAsyncDisposable
             && parts[0] == "homecore"
             && parts[1] == "devices"
             && parts[3] == "state"
-            && OnState is not null)
+            && (OnStateWithRetain is not null || OnState is not null))
         {
             try
             {
                 var state = JsonDocument.Parse(e.ApplicationMessage.PayloadSegment).RootElement;
-                await OnState.Invoke(parts[2], state);
+                if (OnStateWithRetain is { } withRetain)
+                    await withRetain(parts[2], state, e.ApplicationMessage.Retain);
+                else if (OnState is { } plain)
+                    await plain(parts[2], state);
             }
             catch (Exception ex)
             {
