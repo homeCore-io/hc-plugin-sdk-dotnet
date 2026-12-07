@@ -128,6 +128,20 @@ public delegate Task ApiAccessHandler(string url, string key, IReadOnlyList<stri
 public delegate Task StateHandler(string deviceId, JsonElement state);
 
 /// <summary>
+/// Handles a state update for a device this plugin does not own, and says
+/// whether it was the broker's retained copy.
+/// </summary>
+/// <param name="deviceId">The device whose state this is.</param>
+/// <param name="state">The state as the owning plugin published it.</param>
+/// <param name="retain">
+/// True when the broker delivered the state it had stored, because this plugin
+/// (re)subscribed — at start or after a reconnect — rather than because the
+/// device has just reported. A retained state can be hours old. False for a
+/// live report.
+/// </param>
+public delegate Task RetainedStateHandler(string deviceId, JsonElement state, bool retain);
+
+/// <summary>
 /// Handles a structured <c>set_config</c> payload.
 /// </summary>
 /// <remarks>
@@ -185,7 +199,7 @@ public sealed class PluginClient : IAsyncDisposable
     private LogLevel _logForwardMinLevel = LogLevel.Information;
 
     /// <summary>This SDK's version, reported in every heartbeat.</summary>
-    public const string SdkVersion = "0.4.7";
+    public const string SdkVersion = "0.4.8";
 
     /// <summary>
     /// The wire protocol this SDK speaks, which is core's hc-types version.
@@ -309,6 +323,18 @@ public sealed class PluginClient : IAsyncDisposable
     /// Only for cross-device consumers.
     /// </summary>
     public StateHandler? OnState { get; set; }
+
+    /// <summary>
+    /// <see cref="OnState"/>, also told whether the state was the broker's
+    /// retained copy. Used in place of <see cref="OnState"/> when set.
+    /// </summary>
+    /// <remarks>
+    /// After a subscribe or a reconnect the broker hands over the last state
+    /// it stored, which can be hours old: a consumer that judges how fresh a
+    /// reading is should not take that delivery as a new report. See
+    /// <see cref="RetainedStateHandler"/>.
+    /// </remarks>
+    public RetainedStateHandler? OnStateWithRetain { get; set; }
 
     /// <summary>Accepts a structured config write. See <see cref="SetConfigHandler"/>.</summary>
     public SetConfigHandler? OnSetConfig { get; set; }
@@ -831,7 +857,8 @@ public sealed class PluginClient : IAsyncDisposable
     /// </summary>
     /// <remarks>
     /// For cross-device consumers — a thermostat reading sensors that belong to
-    /// other plugins. Updates arrive on <see cref="OnState"/>. The broker ACL
+    /// other plugins. Updates arrive on <see cref="OnState"/>, or on
+    /// <see cref="OnStateWithRetain"/> with the MQTT retain flag. The broker ACL
     /// has to allow it: such a plugin needs
     /// <c>allow_sub = ["homecore/devices/+/state"]</c>, broader than a typical
     /// plugin's.
@@ -1195,12 +1222,15 @@ public sealed class PluginClient : IAsyncDisposable
             && parts[0] == "homecore"
             && parts[1] == "devices"
             && parts[3] == "state"
-            && OnState is not null)
+            && (OnStateWithRetain is not null || OnState is not null))
         {
             try
             {
                 var state = JsonDocument.Parse(e.ApplicationMessage.PayloadSegment).RootElement;
-                await OnState.Invoke(parts[2], state);
+                if (OnStateWithRetain is { } withRetain)
+                    await withRetain(parts[2], state, e.ApplicationMessage.Retain);
+                else if (OnState is { } plain)
+                    await plain(parts[2], state);
             }
             catch (Exception ex)
             {
@@ -1252,7 +1282,48 @@ public sealed class PluginClient : IAsyncDisposable
 
     // ── Internal: Management ──────────────────────────────────────────────
 
+    /// <summary>
+    /// Answer a management command, whatever the plugin's handler does.
+    /// </summary>
+    /// <remarks>
+    /// A handler that throws where nothing nearer catches it
+    /// (<see cref="OnManagementCommand"/>, <see cref="OnSetConfig"/>) is
+    /// logged and answered with an error naming the action and carrying the
+    /// exception's message, as the Rust SDK does for a panic, rather than
+    /// leaving core to wait out its timeout with no reply. Paths that already
+    /// turn an exception into a reply (actions, <c>api_access</c>) keep theirs.
+    /// </remarks>
     private async Task<JsonObject> HandleManagementCommandAsync(JsonElement cmd)
+    {
+        try
+        {
+            return await DispatchManagementCommandAsync(cmd);
+        }
+        catch (Exception ex)
+        {
+            var action = Text(cmd, "action");
+            var requestId = Text(cmd, "request_id");
+            _logger.LogError(ex, "A management handler failed on {Action} ({RequestId})",
+                action, requestId);
+            // Throwing is how a .NET handler says what went wrong, so the
+            // message goes with the reply, kept short.
+            var message = ex.Message.Length > MaxFailureMessage
+                ? ex.Message[..MaxFailureMessage] + "…"
+                : ex.Message;
+            return ErrorResponse(
+                requestId, $"the plugin failed while handling {action}: {message}");
+        }
+
+        static string Text(JsonElement o, string key) =>
+            o.ValueKind == JsonValueKind.Object
+            && o.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String
+                ? v.GetString() ?? "" : "";
+    }
+
+    /// <summary>How much of an exception's message a failure reply carries.</summary>
+    internal const int MaxFailureMessage = 500;
+
+    private async Task<JsonObject> DispatchManagementCommandAsync(JsonElement cmd)
     {
         var action = cmd.TryGetProperty("action", out var a) ? a.GetString() ?? "" : "";
         var requestId = cmd.TryGetProperty("request_id", out var r) ? r.GetString() ?? "" : "";
@@ -1540,8 +1611,22 @@ public sealed class PluginClient : IAsyncDisposable
             }
             finally
             {
-                await ctx.FinalizeAsync(failure);
-                lock (_streamsLock) _activeStreams.Remove(requestId);
+                try
+                {
+                    await ctx.FinalizeAsync(failure);
+                }
+                catch (Exception ex)
+                {
+                    // Disconnected, most likely. Nothing awaits this task, so
+                    // the exception would go unobserved, and the stream must
+                    // not be left behind as active.
+                    _logger.LogWarning(ex, "Streaming action {Action}: its last event was not sent",
+                        declared.Id);
+                }
+                finally
+                {
+                    lock (_streamsLock) _activeStreams.Remove(requestId);
+                }
             }
         });
 
