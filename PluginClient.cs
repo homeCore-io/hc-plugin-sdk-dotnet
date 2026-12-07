@@ -1252,7 +1252,48 @@ public sealed class PluginClient : IAsyncDisposable
 
     // ── Internal: Management ──────────────────────────────────────────────
 
+    /// <summary>
+    /// Answer a management command, whatever the plugin's handler does.
+    /// </summary>
+    /// <remarks>
+    /// A handler that throws where nothing nearer catches it
+    /// (<see cref="OnManagementCommand"/>, <see cref="OnSetConfig"/>) is
+    /// logged and answered with an error naming the action and carrying the
+    /// exception's message, as the Rust SDK does for a panic, rather than
+    /// leaving core to wait out its timeout with no reply. Paths that already
+    /// turn an exception into a reply (actions, <c>api_access</c>) keep theirs.
+    /// </remarks>
     private async Task<JsonObject> HandleManagementCommandAsync(JsonElement cmd)
+    {
+        try
+        {
+            return await DispatchManagementCommandAsync(cmd);
+        }
+        catch (Exception ex)
+        {
+            var action = Text(cmd, "action");
+            var requestId = Text(cmd, "request_id");
+            _logger.LogError(ex, "A management handler failed on {Action} ({RequestId})",
+                action, requestId);
+            // Throwing is how a .NET handler says what went wrong, so the
+            // message goes with the reply, kept short.
+            var message = ex.Message.Length > MaxFailureMessage
+                ? ex.Message[..MaxFailureMessage] + "…"
+                : ex.Message;
+            return ErrorResponse(
+                requestId, $"the plugin failed while handling {action}: {message}");
+        }
+
+        static string Text(JsonElement o, string key) =>
+            o.ValueKind == JsonValueKind.Object
+            && o.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String
+                ? v.GetString() ?? "" : "";
+    }
+
+    /// <summary>How much of an exception's message a failure reply carries.</summary>
+    internal const int MaxFailureMessage = 500;
+
+    private async Task<JsonObject> DispatchManagementCommandAsync(JsonElement cmd)
     {
         var action = cmd.TryGetProperty("action", out var a) ? a.GetString() ?? "" : "";
         var requestId = cmd.TryGetProperty("request_id", out var r) ? r.GetString() ?? "" : "";
@@ -1540,8 +1581,22 @@ public sealed class PluginClient : IAsyncDisposable
             }
             finally
             {
-                await ctx.FinalizeAsync(failure);
-                lock (_streamsLock) _activeStreams.Remove(requestId);
+                try
+                {
+                    await ctx.FinalizeAsync(failure);
+                }
+                catch (Exception ex)
+                {
+                    // Disconnected, most likely. Nothing awaits this task, so
+                    // the exception would go unobserved, and the stream must
+                    // not be left behind as active.
+                    _logger.LogWarning(ex, "Streaming action {Action}: its last event was not sent",
+                        declared.Id);
+                }
+                finally
+                {
+                    lock (_streamsLock) _activeStreams.Remove(requestId);
+                }
             }
         });
 
