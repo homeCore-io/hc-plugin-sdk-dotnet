@@ -257,6 +257,19 @@ doubling up to a minute apart; a successful connect clears it and resets the
 pace. A broker that is merely unreachable is retried as before. A refused first
 `ConnectAsync` throws, as before.
 
+A subscription the broker refuses (a broker that checks topics, such as
+homeCore's Mosquitto setup, can) is logged as an error once per topic and
+raises the error notice `subscription_refused`, naming up to five refused
+topics: nothing on them reaches the plugin. Every subscription the SDK makes
+is checked — device commands, `SubscribeStateAsync`, and the management topic.
+A topic accepted later drops out of the notice, and the notice clears when none
+is left. A new connection subscribes to everything again, so its answers decide
+afresh; the notice stays up until they come in.
+
+The connection sets TCP_NODELAY (MQTTnet's default too, set explicitly), so
+messages sent in quick succession go out at once instead of waiting in
+batches of up to 40 ms.
+
 **Diagnostics** are free-form facts for someone troubleshooting from a
 distance. homeCore passes them through unchanged and shows them on the
 plugin's page. They go out with the next heartbeat:
