@@ -63,6 +63,21 @@ public class NoticesTests
     }
 
     [Fact]
+    public void SettingItsNoticesKeepsTheSdksOwn()
+    {
+        // subscription_refused is raised only when the broker answers; a plugin
+        // replacing its own notices must not wipe it meanwhile.
+        var n = new PluginNotices();
+        n.Raise(PluginNotice.Error("subscription_refused", "refused"));
+        n.Raise(PluginNotice.Warning("stale", "left over"));
+        n.Set(new[] { PluginNotice.Info("fresh", "current") });
+        Assert.Equal(new[] { "fresh", "subscription_refused" },
+            n.Snapshot().Select(x => x.Code).OrderBy(c => c, StringComparer.Ordinal));
+        n.ClearAll();
+        Assert.Equal(new[] { "subscription_refused" }, n.Snapshot().Select(x => x.Code));
+    }
+
+    [Fact]
     public void OnlyAnActualChangeNotifies()
     {
         var changes = 0;

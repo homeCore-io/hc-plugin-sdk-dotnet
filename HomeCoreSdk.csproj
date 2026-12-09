@@ -4,7 +4,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>HomeCore.PluginSdk</RootNamespace>
     <AssemblyName>HomeCore.PluginSdk</AssemblyName>
-    <Version>0.4.9</Version>
+    <Version>0.4.10</Version>
     <Authors>homeCore Contributors</Authors>
     <Description>Plugin SDK for building homeCore device plugins in .NET</Description>
     <PackageId>HomeCore.PluginSdk</PackageId>
