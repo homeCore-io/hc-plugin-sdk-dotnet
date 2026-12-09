@@ -153,13 +153,20 @@ public sealed class PluginNotices
     /// The right call when a sync cycle re-derives every condition together — it
     /// cannot leave a stale notice behind the way individual raise/clear pairs
     /// can.
+    /// <para>
+    /// The notices the SDK raises about the connection itself (a refused login
+    /// or subscription, the connection taken over) are kept unless
+    /// <paramref name="notices"/> has its own of that code: the plugin doesn't
+    /// derive them, and the SDK raises some only when the broker next answers.
+    /// </para>
     /// </remarks>
     public void Set(IEnumerable<PluginNotice> notices)
     {
         bool changed;
         lock (_lock)
         {
-            var next = notices.ToDictionary(n => n.Code);
+            var next = SdkOwn();
+            foreach (var n in notices) next[n.Code] = n;
             changed = next.Count != _notices.Count
                       || next.Any(kv => !_notices.TryGetValue(kv.Key, out var e) || e != kv.Value);
             _notices.Clear();
@@ -168,16 +175,34 @@ public sealed class PluginNotices
         Notify(changed);
     }
 
+    /// <summary>
+    /// Drop every notice the plugin raised (the SDK's own about the connection
+    /// stay; see <see cref="Set"/>).
+    /// </summary>
     public void ClearAll()
     {
         bool changed;
         lock (_lock)
         {
-            changed = _notices.Count > 0;
+            var kept = SdkOwn();
+            changed = kept.Count != _notices.Count;
             _notices.Clear();
+            foreach (var kv in kept) _notices[kv.Key] = kv.Value;
         }
         Notify(changed);
     }
+
+    /// <summary>The notices the SDK raises and clears itself.</summary>
+    private static readonly HashSet<string> SdkCodes = new()
+    {
+        ConnectionHealth.ReplacedCode,
+        ConnectionHealth.LoginRefusedCode,
+        SubscriptionAnswers.RefusedCode,
+    };
+
+    /// <summary>The SDK's own connection notices now raised. Call under the lock.</summary>
+    private Dictionary<string, PluginNotice> SdkOwn() =>
+        _notices.Where(kv => SdkCodes.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value);
 
     /// <summary>What the next heartbeat will carry.</summary>
     public IReadOnlyList<PluginNotice> Snapshot()
