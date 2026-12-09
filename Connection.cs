@@ -10,7 +10,13 @@
 // All of it goes out on the heartbeat (instance_id, pid, connects, replaced),
 // so homeCore can tell two copies of a plugin apart without a shell on the
 // host.
+//
+// A broker that checks topics (homeCore's Mosquitto setup) can also refuse a
+// subscription, and the plugin then never hears that topic. SubscriptionAnswers
+// reads the broker's answer to every subscription the SDK makes and raises the
+// `subscription_refused` error notice while any topic stands refused.
 
+using Microsoft.Extensions.Logging;
 using MQTTnet.Adapter;
 using MQTTnet.Client;
 
@@ -256,5 +262,98 @@ internal sealed class ConnectionHealth
         }
         if (clear)
             _notices.Clear(ReplacedCode);
+    }
+}
+
+/// <summary>
+/// The broker's answers to this plugin's subscriptions: which topics it
+/// refused. Raises <c>subscription_refused</c> while any are, and clears it
+/// once all are accepted. Thread-safe.
+/// </summary>
+/// <remarks>
+/// MQTTnet answers each <c>SubscribeAsync</c> with a code per topic filter,
+/// so unlike the Rust SDK (whose MQTT client reports a SUBACK by packet id
+/// only) there is nothing to match up: each answer names its topic.
+/// </remarks>
+internal sealed class SubscriptionAnswers
+{
+    public const string RefusedCode = "subscription_refused";
+
+    /// <summary>How many refused topics the notice names before "and N more".</summary>
+    public const int Listed = 5;
+
+    private readonly PluginNotices _notices;
+    private readonly ILogger _logger;
+    private readonly object _lock = new();
+    private readonly SortedSet<string> _refused = new(StringComparer.Ordinal);
+
+    public SubscriptionAnswers(PluginNotices notices, ILogger logger)
+    {
+        _notices = notices;
+        _logger = logger;
+    }
+
+    /// <summary>The topics the broker refused, in order.</summary>
+    public IReadOnlyList<string> Refused
+    {
+        get { lock (_lock) return _refused.ToList(); }
+    }
+
+    /// <summary>
+    /// The codes that mean the broker refused the subscription: everything
+    /// from 0x80 up. An MQTT 3.1.1 broker has only 0x80, which MQTTnet reads as
+    /// <c>UnspecifiedError</c>; MQTT 5 adds <c>NotAuthorized</c> and others.
+    /// </summary>
+    public static bool IsRefused(MqttClientSubscribeResultCode code) => (int)code >= 0x80;
+
+    /// <summary>
+    /// A new connection: every topic is asked for again, so forget what the
+    /// last one refused. The notice stays until the new answers say otherwise.
+    /// </summary>
+    public void NewConnection()
+    {
+        lock (_lock) _refused.Clear();
+    }
+
+    /// <summary>Read the broker's answer to one <c>SubscribeAsync</c>.</summary>
+    public void Observe(MqttClientSubscribeResult result) =>
+        Observe(result.Items.Select(i => (i.TopicFilter.Topic, IsRefused(i.ResultCode))));
+
+    /// <summary>Record answers, as (topic, refused), and raise or clear the notice.</summary>
+    public void Observe(IEnumerable<(string Topic, bool Refused)> answers)
+    {
+        var newlyRefused = new List<string>();
+        PluginNotice? notice;
+        lock (_lock)
+        {
+            foreach (var (topic, refused) in answers)
+            {
+                if (!refused) _refused.Remove(topic);
+                else if (_refused.Add(topic)) newlyRefused.Add(topic);
+            }
+            notice = _refused.Count == 0 ? null : RefusedNotice(_refused);
+        }
+        // Once per topic: a topic already in the set was logged when it went in.
+        foreach (var topic in newlyRefused)
+            _logger.LogError(
+                "The broker refused this plugin's subscription: nothing on that topic will " +
+                "arrive. Check the broker's permissions for this plugin ({Topic})", topic);
+        if (notice is null) _notices.Clear(RefusedCode);
+        else _notices.Raise(notice);
+    }
+
+    internal static PluginNotice RefusedNotice(IReadOnlyCollection<string> topics)
+    {
+        var listed = string.Join(", ", topics.Take(Listed));
+        var more = topics.Count - Math.Min(topics.Count, Listed);
+        var message = $"The broker refused this plugin's subscription to {listed}";
+        if (more > 0) message += $" and {more} more";
+        message += ": nothing on those topics reaches the plugin.";
+        return PluginNotice.Error(
+            RefusedCode,
+            message,
+            "Check the broker's permissions for this plugin. With homeCore's Mosquitto " +
+            "setup a plugin may subscribe to its own homecore/plugins/<plugin id>/ topics " +
+            "and to device topics, and hears commands only for its own devices.");
     }
 }

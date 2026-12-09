@@ -243,6 +243,9 @@ public sealed class PluginClient : IAsyncDisposable
     // reconnect wait is ConnectionHealth.RefusedBackoff: 2 s doubling to a
     // minute, as the Rust SDK does.
     private readonly ConnectionHealth _connection;
+    // The broker's answers to our subscriptions, and the subscription_refused
+    // notice. Every subscription the SDK makes goes through SubscribeTopicAsync.
+    private readonly SubscriptionAnswers _subscriptions;
     // The LiveIds key (id@host:port) this client holds, while it holds one.
     private string? _claimKey;
     private long _droppedCommands;
@@ -382,6 +385,7 @@ public sealed class PluginClient : IAsyncDisposable
                 _ = PublishHeartbeatAsync();
         });
         _connection = new ConnectionHealth(Notices);
+        _subscriptions = new SubscriptionAnswers(Notices, _logger);
 
         _mqtt.ApplicationMessageReceivedAsync += HandleMessageAsync;
         _mqtt.DisconnectedAsync += HandleDisconnectedAsync;
@@ -436,6 +440,18 @@ public sealed class PluginClient : IAsyncDisposable
     {
         Supervised.Watch(_options.PluginId, _logger);
         WatchStopSignals();
+        var mqttOptions = BuildMqttOptions();
+        await _mqtt.ConnectAsync(mqttOptions, ct);
+        _connection.Connected();
+        _mqttOptions = mqttOptions;
+        _logger.LogInformation("Connected to homeCore broker at {Host}:{Port}",
+            _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
+        await AfterConnectAsync(ct);
+    }
+
+    /// <summary>The options every connect uses, the first and each reconnect.</summary>
+    internal MqttClientOptions BuildMqttOptions()
+    {
         var builder = new MqttClientOptionsBuilder()
             .WithTcpServer(_options.EffectiveBrokerHost, _options.EffectiveBrokerPort)
             .WithClientId(_options.PluginId)
@@ -446,14 +462,36 @@ public sealed class PluginClient : IAsyncDisposable
         if (!string.IsNullOrEmpty(password))
             builder.WithCredentials(_options.PluginId, password);
 
-        var mqttOptions = builder.Build();
-        await _mqtt.ConnectAsync(mqttOptions, ct);
-        _connection.Connected();
-        _mqttOptions = mqttOptions;
-        _logger.LogInformation("Connected to homeCore broker at {Host}:{Port}",
-            _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
-        await AfterConnectAsync(ct);
+        var options = builder.Build();
+        // Without TCP_NODELAY, messages sent faster than ~20/s wait in batches
+        // of up to 40 ms (Nagle's algorithm meeting the broker's delayed ACK).
+        // MQTTnet 4 already defaults NoDelay to true, and its builder has no
+        // setting for it; it is set here so it never rests on that default.
+        ((MqttClientTcpOptions)options.ChannelOptions).NoDelay = true;
+        return options;
     }
+
+    /// <summary>
+    /// Subscribe to one topic and read the broker's answer: a refusal is
+    /// logged and raises <c>subscription_refused</c>, an acceptance clears it
+    /// for that topic. Every subscription the SDK makes goes through here.
+    /// </summary>
+    private async Task SubscribeTopicAsync(string topic, CancellationToken ct = default)
+    {
+        var result = await _mqtt.SubscribeAsync(
+            new MqttTopicFilterBuilder()
+                .WithTopic(topic)
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .Build(),
+            ct);
+        _subscriptions.Observe(result);
+    }
+
+    /// <summary>
+    /// The broker's answers so far, for tests: the topics it refused on this
+    /// connection.
+    /// </summary>
+    internal SubscriptionAnswers Subscriptions => _subscriptions;
 
     /// <summary>
     /// What every connect does, the first and each reconnect: subscribe to
@@ -462,6 +500,11 @@ public sealed class PluginClient : IAsyncDisposable
     /// </summary>
     private async Task AfterConnectAsync(CancellationToken ct)
     {
+        // Every topic is asked for again below, so forget what the last
+        // connection refused; subscription_refused stays up until the new
+        // answers say otherwise.
+        _subscriptions.NewConnection();
+
         // Re-subscribe to the devices we already knew about. On a reconnect the
         // broker has forgotten our subscriptions, and OnConnected may register
         // the same devices again — idempotent, but this covers lazy
@@ -476,12 +519,7 @@ public sealed class PluginClient : IAsyncDisposable
 
         if (_mgmt is not null)
         {
-            await _mqtt.SubscribeAsync(
-                new MqttTopicFilterBuilder()
-                    .WithTopic($"homecore/plugins/{PluginId}/manage/cmd")
-                    .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                    .Build(),
-                ct);
+            await SubscribeTopicAsync($"homecore/plugins/{PluginId}/manage/cmd", ct);
             await PublishCapabilitiesAsync();
         }
 
@@ -753,11 +791,7 @@ public sealed class PluginClient : IAsyncDisposable
     {
         _devices.Add(deviceId);
         if (!_mqtt.IsConnected) return Task.CompletedTask;
-        return _mqtt.SubscribeAsync(
-            new MqttTopicFilterBuilder()
-                .WithTopic($"homecore/devices/{deviceId}/cmd")
-                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                .Build());
+        return SubscribeTopicAsync($"homecore/devices/{deviceId}/cmd");
     }
 
     /// <summary>Stop receiving commands for one device.</summary>
@@ -864,11 +898,7 @@ public sealed class PluginClient : IAsyncDisposable
     /// plugin's.
     /// </remarks>
     public Task SubscribeStateAsync(string deviceId) =>
-        _mqtt.SubscribeAsync(
-            new MqttTopicFilterBuilder()
-                .WithTopic($"homecore/devices/{deviceId}/state")
-                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                .Build());
+        SubscribeTopicAsync($"homecore/devices/{deviceId}/state");
 
     /// <summary>Stop receiving state for a device.</summary>
     public Task UnsubscribeStateAsync(string deviceId) =>
@@ -911,12 +941,7 @@ public sealed class PluginClient : IAsyncDisposable
         if (options.Capabilities is not null) options.Capabilities.PluginId = PluginId;
 
         // Subscribe to management command topic.
-        await _mqtt.SubscribeAsync(
-            new MqttTopicFilterBuilder()
-                .WithTopic($"homecore/plugins/{PluginId}/manage/cmd")
-                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-                .Build(),
-            ct);
+        await SubscribeTopicAsync($"homecore/plugins/{PluginId}/manage/cmd", ct);
 
         await PublishCapabilitiesAsync();
 
