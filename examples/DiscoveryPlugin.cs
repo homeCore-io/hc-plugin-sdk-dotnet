@@ -38,7 +38,13 @@ var hubsThatAnswer = new Dictionary<string, string> { ["192.168.1.12"] = "HUB-A1
 
 string? hubHost = null;
 
-var client = new PluginClient(new PluginOptions { PluginId = "plugin.discovery_demo_net" });
+var client = new PluginClient(new PluginOptions { PluginId = "plugin.discovery-demo-net" });
+
+// A hub's device id: the SDK adds this plugin's instance to a local id built
+// from the hub's serial ("HUB-A1B2" → "discovery-demo-net.hub_hub-a1b2").
+string HubDeviceId(string serial) =>
+    client.DeviceId(DeviceIds.LocalId("hub", serial)
+        ?? throw new ArgumentException($"no valid local id from serial {serial}"));
 
 // ── notices ──────────────────────────────────────────────────────────────
 //
@@ -95,7 +101,7 @@ client.OnAction = async (action, @params, ctx) =>
 
                 found++;
                 hubHost = host;
-                var deviceId = $"hub_{serial}";
+                var deviceId = HubDeviceId(serial);
                 await client.RegisterDeviceFullAsync(deviceId, $"Hub {serial}", deviceType: "switch");
                 await client.PublishAvailabilityAsync(deviceId, true);
                 await client.PublishStateAsync(deviceId, new { on = false });
@@ -131,7 +137,7 @@ client.OnAction = async (action, @params, ctx) =>
             // The result is merged into the response, whose "status" says
             // whether the action succeeded, so the result can't use that key.
             if (hubHost is null) return new JsonObject { ["outcome"] = "nothing to forget" };
-            await client.UnregisterDeviceAsync($"hub_{hubsThatAnswer[hubHost]}");
+            await client.UnregisterDeviceAsync(HubDeviceId(hubsThatAnswer[hubHost]));
             hubHost = null;
             RefreshNotices();
             return new JsonObject { ["outcome"] = "forgotten" };

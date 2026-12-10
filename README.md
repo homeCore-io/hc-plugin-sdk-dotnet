@@ -104,9 +104,10 @@ client.OnConnected += async () =>
         Version = "1.0.0",
         ConfigPath = configPath,
     });
-    await client.RegisterDeviceFullAsync("light.01", "Desk Lamp", deviceType: "light");
-    await client.PublishAvailabilityAsync("light.01", true);
-    await client.PublishStateAsync("light.01", new { on = false, brightness_pct = 0 });
+    var lamp = client.DeviceId("desk_lamp"); // "mylight.desk_lamp"
+    await client.RegisterDeviceFullAsync(lamp, "Desk Lamp", deviceType: "light");
+    await client.PublishAvailabilityAsync(lamp, true);
+    await client.PublishStateAsync(lamp, new { on = false, brightness_pct = 0 });
 };
 
 client.OnCommand += async (deviceId, payload) =>
@@ -160,6 +161,46 @@ Four consequences worth internalising:
    or a declared action, `{"action": "toggle"}` — never `{"command": …}`.
    `{"on": true}` restores the last level. See "Names and units" in
    `core/docs/plugin-development.md`.
+
+## Device ids
+
+A device id is `<instance>.<local id>`: the instance is your plugin as
+homeCore installed it (`plugin.hue` → `hue`), and the local id is yours,
+unique within the plugin. Build it with `client.DeviceId(local)` and never
+format one by hand:
+
+```csharp
+// From the device's permanent upstream identity (serial, MAC, hub-assigned
+// number), never a display name; add the hub if you can serve more than one.
+var local = DeviceIds.LocalId(bridgeId, "light", upstreamId)
+    ?? throw new InvalidOperationException("no usable id");
+var id = client.DeviceId(local); // "hue.<bridge>_light_<upstream>"
+```
+
+`DeviceIds.LocalId(parts)` lower-cases each part, turns anything outside
+`a-z 0-9 _ -` into `_` and joins them with `_`; it returns null rather than
+cut an id longer than 64. `client.DeviceId` throws `ArgumentException` for an
+invalid local id.
+
+A device's topics follow its id. One with an instance is in the plugin's
+branch, `homecore/devices/<instance>/<local id>/state` (and `/cmd`,
+`/availability`, …); an id without one (`hue_abc`, from before instances)
+keeps the flat `homecore/devices/<id>/…`. The SDK builds and reads both, so
+nothing else in your plugin changes. `DeviceIds.DeviceTopic(id, kind)` and
+`DeviceIds.ParseDeviceTopic(topic)` are there if you need a topic yourself.
+
+**Moving to the new ids.** Register the device under its new id and say
+what it was, and homeCore renames the device, its rules, history and scenes
+the first time it sees it:
+
+```csharp
+await client.RegisterDeviceFullAsync(client.DeviceId(local), name,
+    deviceType: "light", previousId: "hue_" + upstreamId);
+```
+
+The old id stops being one of your devices, so `ReconcileDevicesAsync` will
+not unregister it. `previousId` is for this transition only and goes in a
+later release.
 
 ## Installing it into homeCore
 
@@ -305,7 +346,7 @@ client.OnCommand += async (deviceId, payload) =>
 };
 ```
 
-It goes to `homecore/devices/{id}/cmd/result` as
+It goes to the device's `cmd/result` topic as
 `{"ok": bool, "code"?: string, "message"?: string}`, QoS 1, not retained.
 
 ## Management: heartbeat, config, actions
@@ -588,7 +629,8 @@ client.OnStateWithRetain = async (deviceId, state, retain) =>
 ```
 
 This needs a broader broker ACL than a normal plugin:
-`allow_sub = ["homecore/devices/+/state"]`.
+`allow_sub = ["homecore/devices/+/state", "homecore/devices/+/+/state"]` (the
+second for devices whose id has an instance, which are in their plugin's branch).
 
 ## Remote config
 
@@ -648,7 +690,9 @@ byte and its contents.
 
 | Method | Purpose |
 |---|---|
-| `RegisterDeviceFullAsync(id, name, deviceType:, area:, capabilities:)` | Register. Everything optional but id and name |
+| `DeviceId(local)` | `<instance>.<local>` for one of this plugin's devices; throws on an invalid local id |
+| `DeviceIds.LocalId(parts...)` | A safe local id from parts, or null |
+| `RegisterDeviceFullAsync(id, name, deviceType:, area:, capabilities:, previousId:)` | Register. Everything optional but id and name; `previousId` renames a device from its old id |
 | `RegisterDeviceTypedAsync(id, name, deviceType, area)` | Register against a built-in type |
 | `RegisterDeviceAsync(id, name, capabilities, area)` | Register with an explicit JSON Schema |
 | `RegisterDeviceSchemaAsync(id, schema)` | Publish a schema separately |
