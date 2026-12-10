@@ -31,9 +31,9 @@ public class StoppingTests
 
         Assert.Equal(new[]
         {
-            "homecore/devices/heat.a/availability offline retain=True",
-            "homecore/devices/light.a/availability offline retain=True",
-            "homecore/devices/light.b/availability offline retain=True",
+            "homecore/devices/heat/a/availability offline retain=True",
+            "homecore/devices/light/a/availability offline retain=True",
+            "homecore/devices/light/b/availability offline retain=True",
             "homecore/plugins/plugin.test/status offline retain=True",
         }, said);
 
@@ -49,7 +49,7 @@ public class StoppingTests
         await throws.SubscribeCommandsAsync("light.a");
         throws.OnStop = () => throw new InvalidOperationException("hook failed");
         await throws.StopAsync();
-        Assert.Contains("homecore/devices/light.a/availability offline retain=True", said);
+        Assert.Contains("homecore/devices/light/a/availability offline retain=True", said);
 
         var (hangs, said2) = Client();
         await hangs.SubscribeCommandsAsync("light.a");

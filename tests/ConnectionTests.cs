@@ -455,7 +455,7 @@ public class ConnectionTests
         c.PublishSink = (t, p, r) => { published.Add((t, p, r)); return Task.CompletedTask; };
         await c.PublishCommandResultAsync("light.01", true);
         await c.PublishCommandResultAsync("light.01", false, "unreachable", "The bridge did not answer.");
-        Assert.Equal("homecore/devices/light.01/cmd/result", published[0].Topic);
+        Assert.Equal("homecore/devices/light/01/cmd/result", published[0].Topic);
         Assert.False(published[0].Retain);
         Assert.Equal("""{"ok":true}""", published[0].Payload);
         Assert.Equal(

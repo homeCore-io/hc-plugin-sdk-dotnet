@@ -103,7 +103,7 @@ public class SubscriptionRefusedTests
     public async Task ARefusalIsPinnedOnItsOwnTopic()
     {
         var port = FreePort();
-        const string refused = "homecore/devices/other.sensor/state";
+        const string refused = "homecore/devices/other/sensor/state";
         await using var broker = await Broker.StartAsync(port, refused);
         await using var client = Client("plugin.sub_refused_topic", port);
         await client.ConnectAsync();
@@ -129,7 +129,7 @@ public class SubscriptionRefusedTests
     public async Task ATopicAcceptedLaterClearsTheNotice()
     {
         var port = FreePort();
-        const string topic = "homecore/devices/other.sensor/state";
+        const string topic = "homecore/devices/other/sensor/state";
         await using var broker = await Broker.StartAsync(port, topic);
         await using var client = Client("plugin.sub_refused_clear", port);
         await client.ConnectAsync();
@@ -148,7 +148,7 @@ public class SubscriptionRefusedTests
     public async Task ANewConnectionAsksAgainAndTheNewAnswersDecide()
     {
         var port = FreePort();
-        const string cmd = "homecore/devices/lamp.01/cmd";
+        const string cmd = "homecore/devices/lamp/01/cmd";
         var first = await Broker.StartAsync(port, cmd);
         await using var client = Client("plugin.sub_refused_reconnect", port);
         var connects = 0;

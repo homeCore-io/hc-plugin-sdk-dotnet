@@ -51,7 +51,7 @@ public class StateRetainTests
 
     private static Task Report(IMqttClient owner, string temp) =>
         owner.PublishAsync(new MqttApplicationMessageBuilder()
-            .WithTopic("homecore/devices/sensor.hall/state")
+            .WithTopic("homecore/devices/sensor/hall/state")
             .WithPayload($$"""{"temperature":{{temp}}}""")
             .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
             .WithRetainFlag(true) // as every plugin publishes state
