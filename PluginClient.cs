@@ -229,10 +229,16 @@ public sealed class PluginClient : IAsyncDisposable
     /// <paramref name="local"/> is outside <c>a-z 0-9 _ -</c> or longer than
     /// 64, or the plugin id names no valid instance.
     /// </exception>
-    public string DeviceId(string local) =>
-        DeviceIds.DeviceIdFor(PluginId, local)
-        ?? throw new ArgumentException(
-            $"not a valid local device id: \"{local}\" (a-z 0-9 _ -, at most 64)", nameof(local));
+    public string DeviceId(string local)
+    {
+        if (!DeviceIds.ValidInstance(DeviceIds.InstanceOf(PluginId)))
+            throw new ArgumentException(
+                $"plugin id \"{PluginId}\" names no valid instance, so its devices can have no ids " +
+                $"(plugin.<a-z 0-9 ->, at most {DeviceIds.InstanceMax}, not plugin.core)", nameof(local));
+        return DeviceIds.DeviceIdFor(PluginId, local)
+            ?? throw new ArgumentException(
+                $"not a valid local device id: \"{local}\" (a-z 0-9 _ -, at most 64)", nameof(local));
+    }
 
     /// <summary>
     /// Fired when a command arrives for one of this plugin's devices, on its

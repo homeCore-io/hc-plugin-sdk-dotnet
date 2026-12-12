@@ -27,6 +27,8 @@ public class DeviceIdsTests
         Assert.Equal("core", DeviceIds.InstanceOf("core.glue"));
         Assert.Equal("core", DeviceIds.InstanceOf("core.mode"));
         Assert.Equal("hue", DeviceIds.InstanceOf("hue"));
+        // A plugin is never core: plugin.core names no instance, as core has it.
+        Assert.Equal("plugin.core", DeviceIds.InstanceOf("plugin.core"));
     }
 
     [Fact]
@@ -149,6 +151,15 @@ public class DeviceIdsTests
         Assert.Equal("hue.abc", c.DeviceId("abc"));
         Assert.Throws<ArgumentException>(() => c.DeviceId("A b"));
         Assert.Throws<ArgumentException>(() => c.DeviceId(new string('a', 65)));
+        var local = Assert.Throws<ArgumentException>(() => c.DeviceId("A b"));
+        Assert.Contains("not a valid local device id", local.Message);
+    }
+
+    [Fact]
+    public void DeviceIdSaysWhenItIsThePluginIdThatNamesNoInstance()
+    {
+        var e = Assert.Throws<ArgumentException>(() => Client("plugin.core").DeviceId("abc"));
+        Assert.Contains("plugin id \"plugin.core\" names no valid instance", e.Message);
     }
 
     /// <summary>Deliver a message the way the broker does.</summary>

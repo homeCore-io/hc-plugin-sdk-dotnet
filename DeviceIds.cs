@@ -57,12 +57,17 @@ public static class DeviceIds
 
     /// <summary>
     /// The instance a plugin id names: <c>plugin.hue</c> → <c>hue</c>,
-    /// <c>core.glue</c> → <c>core</c>; anything else as it is.
+    /// <c>core.glue</c> → <c>core</c>; anything else as it is. A plugin is
+    /// never <c>core</c>: <c>plugin.core</c> names no instance (it stays as
+    /// it is, which is none), as core has it.
     /// </summary>
     public static string InstanceOf(string pluginId)
     {
         if (pluginId.StartsWith("plugin.", StringComparison.Ordinal))
-            return pluginId["plugin.".Length..];
+        {
+            var rest = pluginId["plugin.".Length..];
+            return rest == "core" ? pluginId : rest;
+        }
         if (pluginId == "core" || pluginId.StartsWith("core.", StringComparison.Ordinal))
             return "core";
         return pluginId;
