@@ -96,12 +96,24 @@ internal sealed class DeviceTracker
     /// </remarks>
     public void EnablePersistence(string path)
     {
+        List<string> bad = [];
         try
         {
             var ids = JsonSerializer.Deserialize<List<string>>(File.ReadAllText(path));
             if (ids is not null)
             {
-                lock (_lock) foreach (var id in ids) _ids.Add(id);
+                // An entry that is not `<instance>.<local id>` names no device
+                // core can have: it has no topics to clear and core refuses it.
+                // Said once, and the file rewritten without them.
+                bad = ids.Where(id => DeviceIds.Split(id) is null).Order(StringComparer.Ordinal).ToList();
+                if (bad.Count > 0)
+                    _logger.LogWarning(
+                        "Device snapshot {Path} holds {Count} entries that are not device ids "
+                        + "(<instance>.<local id>), dropped: {Ids}",
+                        path, bad.Count, string.Join(", ", bad));
+                lock (_lock)
+                    foreach (var id in ids)
+                        if (DeviceIds.Split(id) is not null) _ids.Add(id);
                 _logger.LogDebug("Loaded {Count} ids from device snapshot {Path}", ids.Count, path);
             }
         }
@@ -121,6 +133,7 @@ internal sealed class DeviceTracker
                 path, ex.Message);
         }
         _path = path;
+        if (bad.Count > 0) Save();
     }
 
     public void Add(string deviceId)

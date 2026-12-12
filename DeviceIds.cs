@@ -12,21 +12,10 @@ namespace HomeCore.PluginSdk;
 /// device and what the topic is for.
 /// </summary>
 /// <param name="DeviceId">
-/// <c>hue.x</c> from a branch topic; the id as written from a flat one.
+/// The device: <c>hue.x</c> from <c>homecore/devices/hue/x/…</c>.
 /// </param>
 /// <param name="Kind">One of <see cref="DeviceIds.DeviceTopics"/>.</param>
-/// <param name="Branch">Whether it came in the instance's branch.</param>
-// TRANSITION(plugin-identity): `Branch` goes with the flat topics.
-public sealed record DeviceTopic(string DeviceId, string Kind, bool Branch)
-{
-    /// <summary>
-    /// The flat copy of a command that core also sends, during the transition
-    /// release, to a device whose id has an instance. Anything acting on a
-    /// command acts on the branch one only.
-    /// </summary>
-    // TRANSITION(plugin-identity): goes when core stops doubling commands.
-    public bool IsTransitionCopy => !Branch && DeviceIds.Split(DeviceId) is not null;
-}
+public sealed record DeviceTopic(string DeviceId, string Kind);
 
 /// <summary>
 /// Device ids and their MQTT topics.
@@ -37,10 +26,7 @@ public sealed record DeviceTopic(string DeviceId, string Kind, bool Branch)
 /// plugin that provides it, as core named it at install (<c>plugin.hue</c> →
 /// <c>hue</c>); the local id is the plugin's own, unique within the instance.
 /// Its topics are <c>homecore/devices/&lt;instance&gt;/&lt;local id&gt;/…</c>.
-/// </para>
-/// <para>
-/// An id without a valid instance (<c>hue_abc</c>, from before instances)
-/// keeps the flat topics <c>homecore/devices/&lt;id&gt;/…</c>.
+/// An id that is not <c>&lt;instance&gt;.&lt;local id&gt;</c> has no topics.
 /// </para>
 /// </remarks>
 public static class DeviceIds
@@ -118,22 +104,40 @@ public static class DeviceIds
 
     /// <summary>
     /// The topic for <paramref name="kind"/> (one of <see cref="DeviceTopics"/>)
-    /// of a device. A device id with an instance (<c>hue.x</c>) is in its
-    /// instance's branch (<c>homecore/devices/hue/x/cmd</c>); an id from
-    /// before instances is flat (<c>homecore/devices/hue_x/cmd</c>).
+    /// of a device, in its instance's branch: <c>hue.x</c> →
+    /// <c>homecore/devices/hue/x/cmd</c>.
     /// </summary>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="deviceId"/> is not <c>&lt;instance&gt;.&lt;local id&gt;</c>
+    /// (<see cref="Split"/>): such a device has no topics.
+    /// </exception>
     public static string DeviceTopic(string deviceId, string kind)
     {
-        if (Split(deviceId) is ({ } instance, { } local))
-            return $"{Prefix}{instance}/{local}/{kind}";
-        // TRANSITION(plugin-identity): flat topic for an id without an instance; remove with the flat topics.
-        return $"{Prefix}{deviceId}/{kind}";
+        var (instance, local) = Split(deviceId) ?? throw NotADeviceId(deviceId);
+        return $"{Prefix}{instance}/{local}/{kind}";
     }
 
     /// <summary>
-    /// Read a device topic of either shape. Null for anything else, including
-    /// filters (<c>+</c>, <c>#</c>) and a branch whose instance or local id is
-    /// not valid.
+    /// Throws <see cref="ArgumentException"/> for an id that is not
+    /// <c>&lt;instance&gt;.&lt;local id&gt;</c>.
+    /// </summary>
+    internal static void Require(string deviceId, string paramName = "deviceId")
+    {
+        if (Split(deviceId) is null) throw NotADeviceId(deviceId, paramName);
+    }
+
+    private static ArgumentException NotADeviceId(string deviceId, string paramName = "deviceId") =>
+        new($"not a device id: \"{deviceId}\" — a device id is <instance>.<local id> "
+            + "(e.g. hue.abc); build it with DeviceId(DeviceIds.LocalId(...))", paramName);
+
+    /// <summary>
+    /// Read a device topic, <c>homecore/devices/&lt;instance&gt;/&lt;local id&gt;/&lt;kind&gt;</c>.
+    /// Null for anything else, including filters (<c>+</c>, <c>#</c>) and an
+    /// instance or local id that is not valid. The two-level kinds
+    /// (<c>state/partial</c>, <c>cmd/result</c>) are matched first, and no
+    /// one-level kind is <c>partial</c> or <c>result</c>, so a local id that is
+    /// also a kind's name (<c>homecore/devices/hue/state/state</c>) still reads
+    /// right.
     /// </summary>
     public static DeviceTopic? ParseDeviceTopic(string topic)
     {
@@ -156,15 +160,11 @@ public static class DeviceIds
         if (middle is null || kind is null) return null;
 
         var slash = middle.IndexOf('/');
-        if (slash < 0)
-        {
-            // TRANSITION(plugin-identity): flat shape; remove with the flat topics (and `Branch`).
-            return middle.Length > 0 ? new DeviceTopic(middle, kind, false) : null;
-        }
+        if (slash < 0) return null;
         var instance = middle[..slash];
         var local = middle[(slash + 1)..];
         return ValidInstance(instance) && ValidLocalId(local)
-            ? new DeviceTopic($"{instance}.{local}", kind, true)
+            ? new DeviceTopic($"{instance}.{local}", kind)
             : null;
     }
 
