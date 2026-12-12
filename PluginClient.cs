@@ -181,6 +181,10 @@ public sealed class PluginClient : IAsyncDisposable
     // enabled — survives a restart so ReconcileDevicesAsync can tell what has
     // since disappeared.
     private readonly DeviceTracker _devices;
+    // Other plugins' devices whose state this plugin follows (SubscribeStateAsync),
+    // asked for again on every connect: the session is clean, so a reconnected
+    // broker has forgotten them.
+    private readonly HashSet<string> _stateDevices = new(StringComparer.Ordinal);
     private readonly Dictionary<string, StreamContext> _activeStreams = new();
     private readonly object _streamsLock = new();
 
@@ -537,6 +541,12 @@ public sealed class PluginClient : IAsyncDisposable
         var known = _devices.Snapshot().OrderBy(x => x, StringComparer.Ordinal).ToList();
         foreach (var deviceId in known)
             await SubscribeCommandsAsync(deviceId);
+
+        // And the other devices whose state this plugin follows.
+        List<string> followed;
+        lock (_stateDevices) followed = _stateDevices.Order(StringComparer.Ordinal).ToList();
+        foreach (var deviceId in followed)
+            await SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state"), ct);
 
         // Say the alerts again: a restarted core's broker has forgotten them.
         await RepublishAlertsAsync();
@@ -961,12 +971,24 @@ public sealed class PluginClient : IAsyncDisposable
     /// <exception cref="ArgumentException">
     /// <paramref name="deviceId"/> is not <c>&lt;instance&gt;.&lt;local id&gt;</c>.
     /// </exception>
-    public Task SubscribeStateAsync(string deviceId) =>
-        SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state"));
+    public Task SubscribeStateAsync(string deviceId)
+    {
+        var topic = DeviceIds.DeviceTopic(deviceId, "state");
+        lock (_stateDevices) _stateDevices.Add(deviceId);
+        // Kept until UnsubscribeStateAsync and asked for again on every
+        // connect, so it can be called before ConnectAsync too.
+        if (!_mqtt.IsConnected) return Task.CompletedTask;
+        return SubscribeTopicAsync(topic);
+    }
 
     /// <summary>Stop receiving state for a device.</summary>
-    public Task UnsubscribeStateAsync(string deviceId) =>
-        _mqtt.UnsubscribeAsync(DeviceIds.DeviceTopic(deviceId, "state"));
+    public Task UnsubscribeStateAsync(string deviceId)
+    {
+        var topic = DeviceIds.DeviceTopic(deviceId, "state");
+        lock (_stateDevices) _stateDevices.Remove(deviceId);
+        if (!_mqtt.IsConnected) return Task.CompletedTask;
+        return _mqtt.UnsubscribeAsync(topic);
+    }
 
     /// <summary>
     /// Record a device as ours and subscribe to its command topic.

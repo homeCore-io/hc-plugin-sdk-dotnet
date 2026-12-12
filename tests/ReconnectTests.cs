@@ -26,6 +26,18 @@ public class ReconnectTests
                 lock (_topics) _topics.Add(e.ApplicationMessage.Topic);
                 return Task.CompletedTask;
             };
+            _server.InterceptingSubscriptionAsync += e =>
+            {
+                lock (_filters) _filters.Add(e.TopicFilter.Topic);
+                return Task.CompletedTask;
+            };
+        }
+
+        private readonly List<string> _filters = new();
+
+        public bool SubscribedTo(string filter)
+        {
+            lock (_filters) return _filters.Contains(filter);
         }
 
         public static async Task<Broker> StartAsync(int port)
@@ -129,6 +141,33 @@ public class ReconnectTests
         await Until(() => second.Saw("homecore/plugins/plugin.test/register"), "the device registered again");
         Assert.Equal(1, client.HeartbeatLoops);
         Assert.Equal(1, disconnects);
+
+        await client.StopAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public async Task AnotherDevicesStateIsAskedForAgainAfterAReconnect()
+    {
+        // A clean session: the new connection's broker knows nothing of the
+        // last one's subscriptions.
+        var port = FreePort();
+        var first = await Broker.StartAsync(port);
+        await using var client = Client(port);
+        var connects = 0;
+        client.OnConnected += () => { Interlocked.Increment(ref connects); return Task.CompletedTask; };
+        await client.ConnectAsync();
+        await client.SubscribeStateAsync("sensor.hall");
+        await client.SubscribeStateAsync("sensor.porch");
+        await client.UnsubscribeStateAsync("sensor.porch");
+        Assert.True(first.SubscribedTo("homecore/devices/sensor/hall/state"));
+
+        await first.DisposeAsync();
+        var run = client.RunAsync();
+        await using var second = await Broker.StartAsync(port);
+        await Until(() => Volatile.Read(ref connects) == 2, "the reconnect");
+        await Until(() => second.SubscribedTo("homecore/devices/sensor/hall/state"), "the state asked for again");
+        Assert.False(second.SubscribedTo("homecore/devices/sensor/porch/state"));
 
         await client.StopAsync();
         await run.WaitAsync(TimeSpan.FromSeconds(2));
