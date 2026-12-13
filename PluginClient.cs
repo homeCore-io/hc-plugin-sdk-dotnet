@@ -203,7 +203,7 @@ public sealed class PluginClient : IAsyncDisposable
     private LogLevel _logForwardMinLevel = LogLevel.Information;
 
     /// <summary>This SDK's version, reported in every heartbeat.</summary>
-    public const string SdkVersion = "0.4.12";
+    public const string SdkVersion = "0.4.13";
 
     /// <summary>
     /// The wire protocol this SDK speaks, which is core's hc-types version.
@@ -569,6 +569,20 @@ public sealed class PluginClient : IAsyncDisposable
 
     // ── State Publishing ──────────────────────────────────────────────────
 
+    /// <summary>
+    /// A partial that takes attribute names out of the device's stored state:
+    /// <c>{"_hc": {"remove": [...]}}</c>, for <see cref="PublishStatePartialAsync"/>.
+    /// For names a plugin no longer publishes (moved to the shared vocabulary):
+    /// homeCore keeps a null in a partial as a null, so sending the old name as
+    /// null would leave it there.
+    /// </summary>
+    public static JsonObject RemovalPatch(params string[] names)
+    {
+        var list = new JsonArray();
+        foreach (var n in names) list.Add(n);
+        return new JsonObject { ["_hc"] = new JsonObject { ["remove"] = list } };
+    }
+
     /// <summary>Publish full device state (retained).</summary>
     public Task PublishStateAsync(string deviceId, object state, JsonObject? change = null)
     {
@@ -576,7 +590,11 @@ public sealed class PluginClient : IAsyncDisposable
         return PublishAsync(DeviceIds.DeviceTopic(deviceId, "state"), payload, retain: true);
     }
 
-    /// <summary>Publish partial device state (JSON merge-patch, not retained).</summary>
+    /// <summary>
+    /// Publish partial device state (not retained): only the keys given. A null is
+    /// kept as a null (a value the device can't read now); to take keys out, send
+    /// <see cref="RemovalPatch"/>.
+    /// </summary>
     public Task PublishStatePartialAsync(string deviceId, object patch, JsonObject? change = null)
     {
         var payload = WithChangeMetadata(patch, change);
