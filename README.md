@@ -182,25 +182,14 @@ var id = client.DeviceId(local); // "hue.<bridge>_light_<upstream>"
 cut an id longer than 64. `client.DeviceId` throws `ArgumentException` for an
 invalid local id.
 
-A device's topics follow its id. One with an instance is in the plugin's
-branch, `homecore/devices/<instance>/<local id>/state` (and `/cmd`,
-`/availability`, …); an id without one (`hue_abc`, from before instances)
-keeps the flat `homecore/devices/<id>/…`. The SDK builds and reads both, so
-nothing else in your plugin changes. `DeviceIds.DeviceTopic(id, kind)` and
-`DeviceIds.ParseDeviceTopic(topic)` are there if you need a topic yourself.
-
-**Moving to the new ids.** Register the device under its new id and say
-what it was, and homeCore renames the device, its rules, history and scenes
-the first time it sees it:
-
-```csharp
-await client.RegisterDeviceFullAsync(client.DeviceId(local), name,
-    deviceType: "light", previousId: "hue_" + upstreamId);
-```
-
-The old id stops being one of your devices, so `ReconcileDevicesAsync` will
-not unregister it. `previousId` is for this transition only and goes in a
-later release.
+A device's topics follow its id: it is in the plugin's branch,
+`homecore/devices/<instance>/<local id>/state` (and `/cmd`, `/availability`,
+…). The SDK builds and reads them, so nothing else in your plugin changes.
+`DeviceIds.DeviceTopic(id, kind)` and `DeviceIds.ParseDeviceTopic(topic)` are
+there if you need a topic yourself. An id that is not `<instance>.<local id>`
+has no topics: every `RegisterDevice*Async`, `SubscribeCommandsAsync` and
+`SubscribeStateAsync` throws `ArgumentException` for one, before anything is
+sent.
 
 ## Installing it into homeCore
 
@@ -629,8 +618,7 @@ client.OnStateWithRetain = async (deviceId, state, retain) =>
 ```
 
 This needs a broader broker ACL than a normal plugin:
-`allow_sub = ["homecore/devices/+/state", "homecore/devices/+/+/state"]` (the
-second for devices whose id has an instance, which are in their plugin's branch).
+`allow_sub = ["homecore/devices/+/+/state"]`.
 
 ## Remote config
 
@@ -692,7 +680,7 @@ byte and its contents.
 |---|---|
 | `DeviceId(local)` | `<instance>.<local>` for one of this plugin's devices; throws on an invalid local id |
 | `DeviceIds.LocalId(parts...)` | A safe local id from parts, or null |
-| `RegisterDeviceFullAsync(id, name, deviceType:, area:, capabilities:, previousId:)` | Register. Everything optional but id and name; `previousId` renames a device from its old id |
+| `RegisterDeviceFullAsync(id, name, deviceType:, area:, capabilities:)` | Register. Everything optional but id and name |
 | `RegisterDeviceTypedAsync(id, name, deviceType, area)` | Register against a built-in type |
 | `RegisterDeviceAsync(id, name, capabilities, area)` | Register with an explicit JSON Schema |
 | `RegisterDeviceSchemaAsync(id, schema)` | Publish a schema separately |

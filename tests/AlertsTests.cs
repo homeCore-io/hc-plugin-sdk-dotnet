@@ -145,12 +145,12 @@ public class AlertsTests
     public async Task SetAlertsPublishesTheWholeListRetained()
     {
         var (c, log) = Captured();
-        await c.SetAlertsAsync("wled_1", new[]
+        await c.SetAlertsAsync("wled.1", new[]
         {
             new PluginAlert { Topic = "firmware_update", Reason = "out", Key = "17.0.0" },
         });
         var p = Assert.Single(log);
-        Assert.Equal("homecore/devices/wled_1/alerts", p.Topic);
+        Assert.Equal("homecore/devices/wled/1/alerts", p.Topic);
         Assert.True(p.Retain);
         AssertJson("""[{"topic":"firmware_update","key":"17.0.0","reason":"out"}]""",
             JsonNode.Parse(p.Payload)!);
@@ -170,10 +170,10 @@ public class AlertsTests
     public async Task AnEmptyListClearsAndIsForgotten()
     {
         var (c, log) = Captured();
-        await c.SetAlertsAsync("wled_1", new[] { new PluginAlert { Topic = "t", Reason = "r" } });
-        await c.SetAlertsAsync("wled_1", Array.Empty<PluginAlert>());
+        await c.SetAlertsAsync("wled.1", new[] { new PluginAlert { Topic = "t", Reason = "r" } });
+        await c.SetAlertsAsync("wled.1", Array.Empty<PluginAlert>());
         // The empty list goes out — it is what clears the retained message.
-        Assert.Equal(new Published("homecore/devices/wled_1/alerts", "[]", true), log[^1]);
+        Assert.Equal(new Published("homecore/devices/wled/1/alerts", "[]", true), log[^1]);
 
         log.Clear();
         await Republish(c);
@@ -186,11 +186,11 @@ public class AlertsTests
         // A restarted core's broker has forgotten its retained messages; an
         // alert set an hour ago must not vanish because core did.
         var (c, log) = Captured();
-        await c.SetAlertsAsync("a", new[] { new PluginAlert { Topic = "k", Reason = "first" } });
-        await c.SetAlertsAsync("a", new[] { new PluginAlert { Topic = "k", Reason = "second" } });
+        await c.SetAlertsAsync("x.a", new[] { new PluginAlert { Topic = "k", Reason = "first" } });
+        await c.SetAlertsAsync("x.a", new[] { new PluginAlert { Topic = "k", Reason = "second" } });
         await c.SetPluginAlertsAsync(new[] { new PluginAlert { Topic = "p", Reason = "mine" } });
-        await c.SetAlertsAsync("gone", new[] { new PluginAlert { Topic = "x", Reason = "y" } });
-        await c.SetAlertsAsync("gone", Array.Empty<PluginAlert>());
+        await c.SetAlertsAsync("x.gone", new[] { new PluginAlert { Topic = "x", Reason = "y" } });
+        await c.SetAlertsAsync("x.gone", Array.Empty<PluginAlert>());
 
         for (var i = 0; i < 2; i++)
         {
@@ -199,7 +199,7 @@ public class AlertsTests
             Assert.Equal(
                 new[]
                 {
-                    new Published("homecore/devices/a/alerts", """[{"topic":"k","reason":"second"}]""", true),
+                    new Published("homecore/devices/x/a/alerts", """[{"topic":"k","reason":"second"}]""", true),
                     new Published("homecore/plugins/plugin.test/alerts", """[{"topic":"p","reason":"mine"}]""", true),
                 },
                 log);
@@ -212,12 +212,12 @@ public class AlertsTests
         // MQTTnet does not queue while disconnected. A clear that was simply
         // dropped would leave the broker holding the stale list it retained.
         var c = new PluginClient(new PluginOptions { PluginId = "plugin.test" });
-        await c.SetAlertsAsync("wled_1", Array.Empty<PluginAlert>()); // offline: held, not thrown
+        await c.SetAlertsAsync("wled.1", Array.Empty<PluginAlert>()); // offline: held, not thrown
 
         var log = new List<Published>();
         c.PublishSink = (t, p, r) => { log.Add(new Published(t, p, r)); return Task.CompletedTask; };
         await Republish(c);
-        Assert.Equal(new[] { new Published("homecore/devices/wled_1/alerts", "[]", true) }, log);
+        Assert.Equal(new[] { new Published("homecore/devices/wled/1/alerts", "[]", true) }, log);
 
         // Delivered, so forgotten.
         log.Clear();

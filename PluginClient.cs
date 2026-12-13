@@ -181,6 +181,10 @@ public sealed class PluginClient : IAsyncDisposable
     // enabled — survives a restart so ReconcileDevicesAsync can tell what has
     // since disappeared.
     private readonly DeviceTracker _devices;
+    // Other plugins' devices whose state this plugin follows (SubscribeStateAsync),
+    // asked for again on every connect: the session is clean, so a reconnected
+    // broker has forgotten them.
+    private readonly HashSet<string> _stateDevices = new(StringComparer.Ordinal);
     private readonly Dictionary<string, StreamContext> _activeStreams = new();
     private readonly object _streamsLock = new();
 
@@ -199,7 +203,7 @@ public sealed class PluginClient : IAsyncDisposable
     private LogLevel _logForwardMinLevel = LogLevel.Information;
 
     /// <summary>This SDK's version, reported in every heartbeat.</summary>
-    public const string SdkVersion = "0.4.10";
+    public const string SdkVersion = "0.4.12";
 
     /// <summary>
     /// The wire protocol this SDK speaks, which is core's hc-types version.
@@ -225,10 +229,16 @@ public sealed class PluginClient : IAsyncDisposable
     /// <paramref name="local"/> is outside <c>a-z 0-9 _ -</c> or longer than
     /// 64, or the plugin id names no valid instance.
     /// </exception>
-    public string DeviceId(string local) =>
-        DeviceIds.DeviceIdFor(PluginId, local)
-        ?? throw new ArgumentException(
-            $"not a valid local device id: \"{local}\" (a-z 0-9 _ -, at most 64)", nameof(local));
+    public string DeviceId(string local)
+    {
+        if (!DeviceIds.ValidInstance(DeviceIds.InstanceOf(PluginId)))
+            throw new ArgumentException(
+                $"plugin id \"{PluginId}\" names no valid instance, so its devices can have no ids " +
+                $"(plugin.<a-z 0-9 ->, at most {DeviceIds.InstanceMax}, not plugin.core)", nameof(local));
+        return DeviceIds.DeviceIdFor(PluginId, local)
+            ?? throw new ArgumentException(
+                $"not a valid local device id: \"{local}\" (a-z 0-9 _ -, at most 64)", nameof(local));
+    }
 
     /// <summary>
     /// Fired when a command arrives for one of this plugin's devices, on its
@@ -538,6 +548,12 @@ public sealed class PluginClient : IAsyncDisposable
         foreach (var deviceId in known)
             await SubscribeCommandsAsync(deviceId);
 
+        // And the other devices whose state this plugin follows.
+        List<string> followed;
+        lock (_stateDevices) followed = _stateDevices.Order(StringComparer.Ordinal).ToList();
+        foreach (var deviceId in followed)
+            await SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state"), ct);
+
         // Say the alerts again: a restarted core's broker has forgotten them.
         await RepublishAlertsAsync();
 
@@ -755,12 +771,14 @@ public sealed class PluginClient : IAsyncDisposable
     /// <param name="name">The display name.</param>
     /// <param name="capabilities">The device's JSON capability schema.</param>
     /// <param name="area">The area it is in, if known.</param>
-    /// <param name="previousId">See <see cref="RegisterDeviceFullAsync"/>.</param>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="deviceId"/> is not <c>&lt;instance&gt;.&lt;local id&gt;</c>;
+    /// nothing is sent.
+    /// </exception>
     public Task RegisterDeviceAsync(
-        string deviceId, string name, object capabilities, string? area = null,
-        // TRANSITION(plugin-identity): previousId goes when every plugin is on the new ids.
-        string? previousId = null)
+        string deviceId, string name, object capabilities, string? area = null)
     {
+        DeviceIds.Require(deviceId);
         var payload = new JsonObject
         {
             ["device_id"] = deviceId,
@@ -769,7 +787,7 @@ public sealed class PluginClient : IAsyncDisposable
             ["capabilities"] = JsonSerializer.SerializeToNode(capabilities),
         };
         if (area is not null) payload["area"] = area;
-        return RegisterAsync(deviceId, payload, previousId);
+        return RegisterAsync(deviceId, payload);
     }
 
     /// <summary>Register a device by type name (homeCore resolves capabilities from catalog).</summary>
@@ -777,12 +795,14 @@ public sealed class PluginClient : IAsyncDisposable
     /// <param name="name">The display name.</param>
     /// <param name="deviceType">A built-in device type.</param>
     /// <param name="area">The area it is in, if known.</param>
-    /// <param name="previousId">See <see cref="RegisterDeviceFullAsync"/>.</param>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="deviceId"/> is not <c>&lt;instance&gt;.&lt;local id&gt;</c>;
+    /// nothing is sent.
+    /// </exception>
     public Task RegisterDeviceTypedAsync(
-        string deviceId, string name, string deviceType, string? area = null,
-        // TRANSITION(plugin-identity): previousId goes when every plugin is on the new ids.
-        string? previousId = null)
+        string deviceId, string name, string deviceType, string? area = null)
     {
+        DeviceIds.Require(deviceId);
         var payload = new JsonObject
         {
             ["device_id"] = deviceId,
@@ -791,7 +811,7 @@ public sealed class PluginClient : IAsyncDisposable
             ["device_type"] = deviceType,
         };
         if (area is not null) payload["area"] = area;
-        return RegisterAsync(deviceId, payload, previousId);
+        return RegisterAsync(deviceId, payload);
     }
 
     /// <summary>Register a device with all optional fields.</summary>
@@ -800,20 +820,15 @@ public sealed class PluginClient : IAsyncDisposable
     /// <param name="deviceType">A built-in device type.</param>
     /// <param name="area">The area it is in, if known.</param>
     /// <param name="capabilities">The device's JSON capability schema.</param>
-    /// <param name="previousId">
-    /// The id this device was registered under before ids carried their
-    /// instance (<c>hue_abc</c>, now <c>hue.abc</c>). Sent as
-    /// <c>previous_id</c>: core renames the device, its rules, history and
-    /// scenes to the new id the first time it sees it. The old id stops being
-    /// one of this plugin's devices, so <see cref="ReconcileDevicesAsync"/>
-    /// never unregisters it. For the transition release only.
-    /// </param>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="deviceId"/> is not <c>&lt;instance&gt;.&lt;local id&gt;</c>;
+    /// nothing is sent.
+    /// </exception>
     public Task RegisterDeviceFullAsync(
         string deviceId, string name,
-        string? deviceType = null, string? area = null, object? capabilities = null,
-        // TRANSITION(plugin-identity): previousId goes when every plugin is on the new ids.
-        string? previousId = null)
+        string? deviceType = null, string? area = null, object? capabilities = null)
     {
+        DeviceIds.Require(deviceId);
         var payload = new JsonObject
         {
             ["device_id"] = deviceId,
@@ -823,20 +838,14 @@ public sealed class PluginClient : IAsyncDisposable
         if (deviceType is not null) payload["device_type"] = deviceType;
         if (area is not null) payload["area"] = area;
         if (capabilities is not null) payload["capabilities"] = JsonSerializer.SerializeToNode(capabilities);
-        return RegisterAsync(deviceId, payload, previousId);
+        return RegisterAsync(deviceId, payload);
     }
 
     /// <summary>Publish a registration, then track the device and subscribe to its commands.</summary>
-    private async Task RegisterAsync(string deviceId, JsonObject payload, string? previousId)
+    private async Task RegisterAsync(string deviceId, JsonObject payload)
     {
-        // TRANSITION(plugin-identity): the per-device rename; `previous_id` goes when every plugin is on the new ids.
-        if (previousId is not null) payload["previous_id"] = previousId;
         await PublishAsync($"homecore/plugins/{PluginId}/register", payload, retain: false);
         await TrackDeviceAsync(deviceId);
-        // TRANSITION(plugin-identity): the old id is renamed by core, not a
-        // device this plugin still has (a reconcile would unregister it).
-        if (previousId is not null && previousId != deviceId)
-            _devices.Remove(previousId);
     }
 
     /// <summary>Publish a device capability schema (retained).</summary>
@@ -851,8 +860,12 @@ public sealed class PluginClient : IAsyncDisposable
     /// it. Reach for it only when homeCore knows about a device this plugin did
     /// not register.
     /// </remarks>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="deviceId"/> is not <c>&lt;instance&gt;.&lt;local id&gt;</c>.
+    /// </exception>
     public Task SubscribeCommandsAsync(string deviceId)
     {
+        DeviceIds.Require(deviceId);
         _devices.Add(deviceId);
         if (!_mqtt.IsConnected) return Task.CompletedTask;
         return SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "cmd"));
@@ -958,16 +971,30 @@ public sealed class PluginClient : IAsyncDisposable
     /// other plugins. Updates arrive on <see cref="OnState"/>, or on
     /// <see cref="OnStateWithRetain"/> with the MQTT retain flag. The broker ACL
     /// has to allow it: such a plugin needs
-    /// <c>allow_sub = ["homecore/devices/+/state"]</c> (and
-    /// <c>homecore/devices/+/+/state</c> for devices whose id has an instance,
-    /// which are in their plugin's branch), broader than a typical plugin's.
+    /// <c>allow_sub = ["homecore/devices/+/+/state"]</c>, broader than a
+    /// typical plugin's.
     /// </remarks>
-    public Task SubscribeStateAsync(string deviceId) =>
-        SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state"));
+    /// <exception cref="ArgumentException">
+    /// <paramref name="deviceId"/> is not <c>&lt;instance&gt;.&lt;local id&gt;</c>.
+    /// </exception>
+    public Task SubscribeStateAsync(string deviceId)
+    {
+        var topic = DeviceIds.DeviceTopic(deviceId, "state");
+        lock (_stateDevices) _stateDevices.Add(deviceId);
+        // Kept until UnsubscribeStateAsync and asked for again on every
+        // connect, so it can be called before ConnectAsync too.
+        if (!_mqtt.IsConnected) return Task.CompletedTask;
+        return SubscribeTopicAsync(topic);
+    }
 
     /// <summary>Stop receiving state for a device.</summary>
-    public Task UnsubscribeStateAsync(string deviceId) =>
-        _mqtt.UnsubscribeAsync(DeviceIds.DeviceTopic(deviceId, "state"));
+    public Task UnsubscribeStateAsync(string deviceId)
+    {
+        var topic = DeviceIds.DeviceTopic(deviceId, "state");
+        lock (_stateDevices) _stateDevices.Remove(deviceId);
+        if (!_mqtt.IsConnected) return Task.CompletedTask;
+        return _mqtt.UnsubscribeAsync(topic);
+    }
 
     /// <summary>
     /// Record a device as ours and subscribe to its command topic.
@@ -1277,18 +1304,13 @@ public sealed class PluginClient : IAsyncDisposable
     {
         var topic = e.ApplicationMessage.Topic;
 
-        // A device's topics, flat (homecore/devices/{id}/…) or in its
-        // instance's branch (homecore/devices/{instance}/{local}/…).
+        // A device's topics: homecore/devices/{instance}/{local}/…
         if (DeviceIds.ParseDeviceTopic(topic) is { } device)
         {
             var deviceId = device.DeviceId;
             switch (device.Kind)
             {
                 case "cmd":
-                    // The flat copy core also sends to a device with an
-                    // instance is never a second command.
-                    // TRANSITION(plugin-identity): goes when core stops doubling commands.
-                    if (device.IsTransitionCopy) return;
                     // Belt and braces alongside the per-device subscription: a
                     // broker that hands us a topic we did not ask for must not
                     // turn into this plugin acting on another plugin's device.
@@ -1328,6 +1350,15 @@ public sealed class PluginClient : IAsyncDisposable
                 default:
                     return;
             }
+        }
+        if (topic.StartsWith("homecore/devices/", StringComparison.Ordinal))
+        {
+            // Nothing this plugin subscribes to has another shape; a broker
+            // that hands one over anyway is worth knowing about.
+            _logger.LogWarning(
+                "Ignoring a message on {Topic}: not a device topic "
+                + "(homecore/devices/<instance>/<local id>/<kind>)", topic);
+            return;
         }
 
         var parts = topic.Split('/');
