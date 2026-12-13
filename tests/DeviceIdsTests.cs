@@ -321,4 +321,11 @@ public class DeviceIdsTests
         await c.RegisterDeviceFullAsync("hue.c", "C", deviceType: "light");
         Assert.All(said, p => Assert.False(JsonNode.Parse(p)!.AsObject().ContainsKey("previous_id")));
     }
+
+    [Fact]
+    public void RemovalPatchNamesTheKeysHomeCoreRemoves()
+    {
+        var p = PluginClient.RemovalPatch("temp_c", "temp_f");
+        Assert.Equal("{\"_hc\":{\"remove\":[\"temp_c\",\"temp_f\"]}}", p.ToJsonString());
+    }
 }

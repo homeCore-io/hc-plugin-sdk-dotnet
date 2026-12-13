@@ -696,7 +696,8 @@ here it is one.
 | Method | Purpose |
 |---|---|
 | `PublishStateAsync(id, state)` | Full state, retained |
-| `PublishStatePartialAsync(id, patch)` | Merge-patch — only the keys given |
+| `PublishStatePartialAsync(id, patch)` | Only the keys given; a null stays a null |
+| `PluginClient.RemovalPatch(names)` | A partial that removes names you no longer publish |
 | `PublishStateForCommandAsync(id, state, cmd, fallbackSource)` | Full state, with provenance from the command |
 | `PublishStatePartialForCommandAsync(...)` | The partial equivalent |
 
