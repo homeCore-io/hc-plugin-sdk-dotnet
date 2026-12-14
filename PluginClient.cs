@@ -203,7 +203,7 @@ public sealed class PluginClient : IAsyncDisposable
     private LogLevel _logForwardMinLevel = LogLevel.Information;
 
     /// <summary>This SDK's version, reported in every heartbeat.</summary>
-    public const string SdkVersion = "0.4.13";
+    public const string SdkVersion = "0.4.14";
 
     /// <summary>
     /// The wire protocol this SDK speaks, which is core's hc-types version.
@@ -372,6 +372,20 @@ public sealed class PluginClient : IAsyncDisposable
     /// <see cref="RetainedStateHandler"/>.
     /// </remarks>
     public RetainedStateHandler? OnStateWithRetain { get; set; }
+
+    /// <summary>
+    /// Part of the state of a device subscribed to with
+    /// <see cref="SubscribeStateAsync"/> changed: only the keys given.
+    /// </summary>
+    /// <remarks>
+    /// Apply it to the last whole state <see cref="OnState"/> gave. A key whose
+    /// value is null is still there, with no value; keys listed in
+    /// <c>_hc.remove</c> are gone (see <see cref="RemovalPatch"/>), and
+    /// <c>_hc</c> is never an attribute. Partials are not retained: on
+    /// (re)subscribing only the whole state comes back, so a consumer that
+    /// needs the current value at once reads it from homeCore's API.
+    /// </remarks>
+    public StateHandler? OnStatePartial { get; set; }
 
     /// <summary>Accepts a structured config write. See <see cref="SetConfigHandler"/>.</summary>
     public SetConfigHandler? OnSetConfig { get; set; }
@@ -552,7 +566,10 @@ public sealed class PluginClient : IAsyncDisposable
         List<string> followed;
         lock (_stateDevices) followed = _stateDevices.Order(StringComparer.Ordinal).ToList();
         foreach (var deviceId in followed)
+        {
             await SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state"), ct);
+            await SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state/partial"), ct);
+        }
 
         // Say the alerts again: a restarted core's broker has forgotten them.
         await RepublishAlertsAsync();
@@ -986,8 +1003,10 @@ public sealed class PluginClient : IAsyncDisposable
     /// </summary>
     /// <remarks>
     /// For cross-device consumers — a thermostat reading sensors that belong to
-    /// other plugins. Updates arrive on <see cref="OnState"/>, or on
-    /// <see cref="OnStateWithRetain"/> with the MQTT retain flag. The broker ACL
+    /// other plugins. Whole states arrive on <see cref="OnState"/>, or on
+    /// <see cref="OnStateWithRetain"/> with the MQTT retain flag, and the
+    /// partial updates most plugins send between them on
+    /// <see cref="OnStatePartial"/>. The broker ACL
     /// has to allow it: such a plugin needs
     /// <c>allow_sub = ["homecore/devices/+/+/state"]</c>, broader than a
     /// typical plugin's.
@@ -995,23 +1014,27 @@ public sealed class PluginClient : IAsyncDisposable
     /// <exception cref="ArgumentException">
     /// <paramref name="deviceId"/> is not <c>&lt;instance&gt;.&lt;local id&gt;</c>.
     /// </exception>
-    public Task SubscribeStateAsync(string deviceId)
+    public async Task SubscribeStateAsync(string deviceId)
     {
         var topic = DeviceIds.DeviceTopic(deviceId, "state");
+        var partial = DeviceIds.DeviceTopic(deviceId, "state/partial");
         lock (_stateDevices) _stateDevices.Add(deviceId);
         // Kept until UnsubscribeStateAsync and asked for again on every
         // connect, so it can be called before ConnectAsync too.
-        if (!_mqtt.IsConnected) return Task.CompletedTask;
-        return SubscribeTopicAsync(topic);
+        if (!_mqtt.IsConnected) return;
+        await SubscribeTopicAsync(topic);
+        await SubscribeTopicAsync(partial);
     }
 
     /// <summary>Stop receiving state for a device.</summary>
-    public Task UnsubscribeStateAsync(string deviceId)
+    public async Task UnsubscribeStateAsync(string deviceId)
     {
         var topic = DeviceIds.DeviceTopic(deviceId, "state");
+        var partial = DeviceIds.DeviceTopic(deviceId, "state/partial");
         lock (_stateDevices) _stateDevices.Remove(deviceId);
-        if (!_mqtt.IsConnected) return Task.CompletedTask;
-        return _mqtt.UnsubscribeAsync(topic);
+        if (!_mqtt.IsConnected) return;
+        await _mqtt.UnsubscribeAsync(topic);
+        await _mqtt.UnsubscribeAsync(partial);
     }
 
     /// <summary>
@@ -1362,6 +1385,19 @@ public sealed class PluginClient : IAsyncDisposable
                     catch (Exception ex)
                     {
                         _logger.LogWarning(ex, "State handler failed for {DeviceId}", deviceId);
+                    }
+                    return;
+
+                case "state/partial" when OnStatePartial is not null:
+                    try
+                    {
+                        var patch = JsonDocument.Parse(e.ApplicationMessage.PayloadSegment).RootElement;
+                        if (patch.ValueKind == JsonValueKind.Object)
+                            await OnStatePartial(deviceId, patch);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Partial state handler failed for {DeviceId}", deviceId);
                     }
                     return;
 
