@@ -152,4 +152,46 @@ public class StateRetainTests
             await broker.StopAsync();
         }
     }
+
+    [Fact]
+    public async Task APartialUpdateArrivesOnOnStatePartialAndNotOnOnState()
+    {
+        var port = FreePort();
+        var broker = await StartBrokerAsync(port);
+        var owner = await OwnerAsync(port);
+        var c = new PluginClient(new PluginOptions
+        {
+            PluginId = "plugin.partial_test",
+            BrokerHost = "127.0.0.1",
+            BrokerPort = port,
+        });
+        try
+        {
+            var whole = 0;
+            var parts = new List<(string Device, double Temp)>();
+            c.OnState = (_, _) => { Interlocked.Increment(ref whole); return Task.CompletedTask; };
+            c.OnStatePartial = (id, patch) =>
+            {
+                lock (parts) parts.Add((id, patch.GetProperty("temperature").GetDouble()));
+                return Task.CompletedTask;
+            };
+            await c.ConnectAsync();
+            await c.SubscribeStateAsync("sensor.hall");
+            await Task.Delay(200); // the subscription settles
+            await owner.PublishAsync(new MqttApplicationMessageBuilder()
+                .WithTopic("homecore/devices/sensor/hall/state/partial")
+                .WithPayload("""{"temperature":21.5}""")
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+                .Build());
+            await Until(() => { lock (parts) return parts.Count == 1; }, "the partial");
+            lock (parts) Assert.Equal(("sensor.hall", 21.5), parts[0]);
+            Assert.Equal(0, whole);
+        }
+        finally
+        {
+            await c.StopAsync();
+            await owner.DisconnectAsync();
+            await broker.StopAsync();
+        }
+    }
 }
