@@ -46,7 +46,7 @@ public static class Supervised
         {
             if (value is not null)
                 logger.LogInformation(
-                    "{PluginId}: started by homeCore through another process, so not watching for homeCore stopping",
+                    "Plugin {PluginId} was started by homeCore through another process (its parent is not homeCore), so it does not stop by itself when homeCore stops",
                     pluginId);
             return;
         }
@@ -61,8 +61,8 @@ public static class Supervised
                 try
                 {
                     logger.LogWarning(
-                        "{PluginId}: homeCore (pid {Core}), which started this plugin, has stopped; stopping too, so the next homeCore's copy runs alone",
-                        pluginId, core);
+                        "homeCore (pid {Core}), which started plugin {PluginId}, has stopped; the plugin stops too, so the copy the next homeCore starts runs alone",
+                        core, pluginId);
                 }
                 catch
                 {

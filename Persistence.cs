@@ -108,8 +108,9 @@ internal sealed class DeviceTracker
                 bad = ids.Where(id => DeviceIds.Split(id) is null).Order(StringComparer.Ordinal).ToList();
                 if (bad.Count > 0)
                     _logger.LogWarning(
-                        "Device snapshot {Path} holds {Count} entries that are not device ids "
-                        + "(<instance>.<local id>), dropped: {Ids}",
+                        "The plugin's list of published devices {Path} holds {Count} entries that are "
+                        + "not device ids (<instance>.<local id>, as homeCore before 0.3 wrote them); "
+                        + "dropping them and writing the file again without: {Ids}",
                         path, bad.Count, string.Join(", ", bad));
                 lock (_lock)
                     foreach (var id in ids)
@@ -128,8 +129,9 @@ internal sealed class DeviceTracker
         catch (Exception ex)
         {
             _logger.LogWarning(
-                "Cannot read device snapshot {Path} ({Error}) — devices registered in "
-                + "earlier runs cannot be reconciled and will linger in homeCore",
+                "Could not read the plugin's list of published devices {Path} ({Error}), so devices "
+                + "registered in earlier runs that are gone now are not removed from homeCore. "
+                + "Remove such devices in homeCore by hand",
                 path, ex.Message);
         }
         _path = path;
@@ -187,7 +189,10 @@ internal sealed class DeviceTracker
         }
         catch (Exception ex)
         {
-            _logger.LogWarning("Device snapshot write failed ({Path}): {Error}", _path, ex.Message);
+            _logger.LogWarning(
+                "Could not save the plugin's list of published devices to {Path}: {Error}. After a "
+                + "restart, devices that went away meanwhile may not be removed from homeCore",
+                _path, ex.Message);
         }
     }
 }

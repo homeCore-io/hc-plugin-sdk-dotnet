@@ -492,8 +492,9 @@ public sealed class PluginClient : IAsyncDisposable
         await _mqtt.ConnectAsync(mqttOptions, ct);
         _connection.Connected();
         _mqttOptions = mqttOptions;
-        _logger.LogInformation("Connected to homeCore broker at {Host}:{Port}",
-            _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
+        _logger.LogInformation(
+            "Plugin {PluginId} connected to homeCore's broker at {Host}:{Port}; subscribing to its topics and publishing its alerts",
+            PluginId, _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
         await AfterConnectAsync(ct);
     }
 
@@ -788,7 +789,9 @@ public sealed class PluginClient : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to republish alerts on {Topic}", topic);
+                _logger.LogWarning(ex,
+                    "Plugin {PluginId} could not publish its alerts on {Topic} again after connecting: {Error}. A homeCore that restarted does not show them until the next connect or the next change",
+                    PluginId, topic, ex.Message);
             }
         }
     }
@@ -974,13 +977,16 @@ public sealed class PluginClient : IAsyncDisposable
             {
                 await UnregisterDeviceAsync(deviceId);
                 unregistered.Add(deviceId);
-                _logger.LogInformation("Unregistered stale device {DeviceId}", deviceId);
+                _logger.LogInformation(
+                    "Plugin {PluginId} removed device {DeviceId} from homeCore: it was registered before but its system no longer reports it",
+                    PluginId, deviceId);
             }
             catch (Exception ex)
             {
                 // One failure must not stop the rest.
                 _logger.LogWarning(
-                    "Failed to unregister stale device {DeviceId}: {Error}", deviceId, ex.Message);
+                    "Plugin {PluginId} could not remove device {DeviceId} from homeCore, though its system no longer reports it: {Error}. It stays in the plugin's list and is tried again at the next check",
+                    PluginId, deviceId, ex.Message);
             }
         }
 
@@ -1088,8 +1094,8 @@ public sealed class PluginClient : IAsyncDisposable
         await PublishHeartbeatAsync();
 
         _logger.LogInformation(
-            "Management protocol enabled (heartbeat every {Interval}s)",
-            options.HeartbeatIntervalSecs);
+            "Plugin {PluginId} answers homeCore's management commands and sends a heartbeat every {Interval}s",
+            PluginId, options.HeartbeatIntervalSecs);
     }
 
     /// <summary>
@@ -1113,13 +1119,17 @@ public sealed class PluginClient : IAsyncDisposable
         try
         {
             var ui = Ui.Load(dir, version);
-            _logger.LogInformation("Serving the plugin's own UI from {Dir} (build {Build})", dir, ui.Build);
+            _logger.LogInformation(
+                "Plugin {PluginId} offers its own screens to the app from {Dir} (build {Build})",
+                PluginId, dir, ui.Build);
             _ui = ui;
             _uiDir = dir;
         }
         catch (UiException ex)
         {
-            _logger.LogWarning("No plugin UI offered ({Dir}): {Error}", dir, ex.Message);
+            _logger.LogWarning(
+                "No plugin UI offered by plugin {PluginId}: its UI folder {Dir} could not be used ({Error}). The app shows its generic screens for this plugin",
+                PluginId, dir, ex.Message);
         }
         return this;
     }
@@ -1131,14 +1141,16 @@ public sealed class PluginClient : IAsyncDisposable
     /// </summary>
     public async Task RunAsync(CancellationToken ct = default)
     {
-        _logger.LogInformation("Plugin {PluginId} event loop running", PluginId);
+        _logger.LogInformation(
+            "Plugin {PluginId} running: handling its messages until it is stopped", PluginId);
         try
         {
             await _stopped.Task.WaitAsync(ct);
         }
         catch (OperationCanceledException)
         {
-            _logger.LogInformation("Plugin {PluginId} shutting down", PluginId);
+            _logger.LogInformation(
+                "Plugin {PluginId} shutting down: the cancellation token given to RunAsync was cancelled", PluginId);
         }
     }
 
@@ -1171,31 +1183,42 @@ public sealed class PluginClient : IAsyncDisposable
             {
                 var run = Task.Run(hook);
                 if (await Task.WhenAny(run, Task.Delay(StopHookLimit)) != run)
-                    _logger.LogWarning("OnStop took over a second; stopping anyway");
+                    _logger.LogWarning(
+                        "Plugin {PluginId}'s own OnStop hook ran past its 1 s limit; marking its devices offline and stopping without waiting for it",
+                        PluginId);
                 else
                     await run;
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "OnStop failed; stopping anyway");
+                _logger.LogError(ex,
+                    "Plugin {PluginId}'s own OnStop hook threw while the plugin was stopping: {Error}. It stops anyway, marking its devices offline",
+                    PluginId, ex.Message);
             }
         }
         _heartbeatCts?.Cancel();
         var ids = _devices.Snapshot().OrderBy(x => x, StringComparer.Ordinal).ToList();
         foreach (var deviceId in ids)
-            await Quietly(PublishAvailabilityAsync(deviceId, false));
-        await Quietly(PublishPluginStatusAsync("offline"));
-        _logger.LogInformation("Plugin {PluginId} stopping; {Count} device(s) offline", PluginId, ids.Count);
+            await Quietly(PublishAvailabilityAsync(deviceId, false), $"marking device {deviceId} offline");
+        await Quietly(PublishPluginStatusAsync("offline"), "reporting the plugin offline");
+        _logger.LogInformation(
+            "Plugin {PluginId} stopping as asked: its {Count} devices and the plugin itself are marked offline in homeCore before it disconnects",
+            PluginId, ids.Count);
         if (_mqtt.IsConnected)
-            await Quietly(_mqtt.DisconnectAsync());
+            await Quietly(_mqtt.DisconnectAsync(), "disconnecting from the broker");
         ReleaseId();
         _stopped.TrySetResult();
     }
 
-    private async Task Quietly(Task task)
+    private async Task Quietly(Task task, string what)
     {
         try { await task; }
-        catch (Exception ex) { _logger.LogWarning("While stopping: {Error}", ex.Message); }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                "Plugin {PluginId} failed at {Step} while stopping: {Error}. It carries on stopping",
+                PluginId, what, ex.Message);
+        }
     }
 
     /// <summary>SIGTERM and Ctrl-C stop the plugin and then exit. Watched once.</summary>
@@ -1255,11 +1278,12 @@ public sealed class PluginClient : IAsyncDisposable
             return Task.CompletedTask;
         if (_connection.Disconnected())
             _logger.LogWarning(
-                "Disconnected within {Seconds}s of connecting: another client with the id {PluginId} " +
-                "may be taking this one's place",
-                ConnectionHealth.ReplacedWithin.TotalSeconds, PluginId);
-        _logger.LogWarning("Lost the connection to the homeCore broker ({Reason}); reconnecting",
-            e.Reason);
+                "Plugin {PluginId} was disconnected within {Seconds}s of connecting; another client " +
+                "may be using the client id {ClientId}, such as a second copy of this plugin",
+                PluginId, ConnectionHealth.ReplacedWithin.TotalSeconds, PluginId);
+        _logger.LogWarning(
+            "Plugin {PluginId} lost its connection to homeCore's broker at {Host}:{Port} ({Reason}); reconnecting",
+            PluginId, _options.EffectiveBrokerHost, _options.EffectiveBrokerPort, e.Reason);
         StartReconnecting();
         return Task.CompletedTask;
     }
@@ -1279,7 +1303,12 @@ public sealed class PluginClient : IAsyncDisposable
         if (OnDisconnected is { } hook)
         {
             try { await hook(); }
-            catch (Exception ex) { _logger.LogError(ex, "OnDisconnected failed"); }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "Plugin {PluginId}'s own OnDisconnected hook threw after the connection dropped: {Error}. Reconnecting anyway",
+                    PluginId, ex.Message);
+            }
         }
 
         var delay = ReconnectDelay;
@@ -1296,7 +1325,7 @@ public sealed class PluginClient : IAsyncDisposable
                     // StopAsync ran while this attempt was in flight: it has
                     // said goodbye and given the id back, and nobody wants
                     // this connection. Close it rather than come back to life.
-                    await Quietly(_mqtt.DisconnectAsync());
+                    await Quietly(_mqtt.DisconnectAsync(), "closing a connection made just as it stopped");
                     break;
                 }
                 _connection.Connected();
@@ -1308,13 +1337,15 @@ public sealed class PluginClient : IAsyncDisposable
                 // The broker answered and said no. Keep trying, slowly: 2 s
                 // doubling to a minute, until a login is accepted.
                 delay = _connection.LoginRefused(ex.ResultCode.ToString());
-                _logger.LogError("The broker refused the login ({Code}); trying again in {Delay}s",
-                    ex.ResultCode, delay.TotalSeconds);
+                _logger.LogError(
+                    "homeCore's broker at {Host}:{Port} refused the login of plugin {PluginId} ({Code}). Check the plugin's broker password in homeCore; trying again in {Delay}s, more slowly each time",
+                    _options.EffectiveBrokerHost, _options.EffectiveBrokerPort, PluginId, ex.ResultCode, delay.TotalSeconds);
             }
             catch (Exception ex)
             {
-                _logger.LogWarning("Reconnect failed ({Error}); trying again in {Delay}s",
-                    ex.Message, delay.TotalSeconds);
+                _logger.LogWarning(
+                    "Plugin {PluginId} could not reconnect to homeCore's broker at {Host}:{Port} ({Error}); trying again in {Delay}s",
+                    PluginId, _options.EffectiveBrokerHost, _options.EffectiveBrokerPort, ex.Message, delay.TotalSeconds);
                 delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, ReconnectDelayMax.Ticks));
             }
         }
@@ -1323,15 +1354,18 @@ public sealed class PluginClient : IAsyncDisposable
         // and closes it; there is nothing to subscribe or announce.
         if (!connected || _closing) return;
 
-        _logger.LogInformation("Reconnected to homeCore broker at {Host}:{Port}",
-            _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
+        _logger.LogInformation(
+            "Plugin {PluginId} reconnected to homeCore's broker at {Host}:{Port}; subscribing to its topics again and republishing its alerts",
+            PluginId, _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
         try
         {
             await AfterConnectAsync(CancellationToken.None);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "After reconnecting");
+            _logger.LogError(ex,
+                "Plugin {PluginId} reconnected, but subscribing to its topics again or republishing failed: {Error}. Some commands or settings may not reach it until the next reconnect",
+                PluginId, ex.Message);
         }
         // Dropped again before the flag was cleared, when no disconnect
         // started a loop of its own.
@@ -1384,7 +1418,9 @@ public sealed class PluginClient : IAsyncDisposable
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogWarning(ex, "State handler failed for {DeviceId}", deviceId);
+                        _logger.LogWarning(ex,
+                            "Plugin {PluginId}'s OnState handler failed on a state update of device {DeviceId}: {Error}. That update is skipped; the plugin carries on",
+                            PluginId, deviceId, ex.Message);
                     }
                     return;
 
@@ -1397,7 +1433,9 @@ public sealed class PluginClient : IAsyncDisposable
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogWarning(ex, "Partial state handler failed for {DeviceId}", deviceId);
+                        _logger.LogWarning(ex,
+                            "Plugin {PluginId}'s OnStatePartial handler failed on a partial state update of device {DeviceId}: {Error}. That update is skipped; the plugin carries on",
+                            PluginId, deviceId, ex.Message);
                     }
                     return;
 
@@ -1410,8 +1448,9 @@ public sealed class PluginClient : IAsyncDisposable
             // Nothing this plugin subscribes to has another shape; a broker
             // that hands one over anyway is worth knowing about.
             _logger.LogWarning(
-                "Ignoring a message on {Topic}: not a device topic "
-                + "(homecore/devices/<instance>/<local id>/<kind>)", topic);
+                "Plugin {PluginId} is ignoring a message on {Topic}: it is under homecore/devices/ but is not a device topic "
+                + "(homecore/devices/<instance>/<local id>/<kind>), such as the flat topics of homeCore before 0.3. "
+                + "Whoever sends it should use the device's own topic", PluginId, topic);
             return;
         }
 
@@ -1437,7 +1476,9 @@ public sealed class PluginClient : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Management command handling failed");
+                _logger.LogWarning(ex,
+                    "Plugin {PluginId} could not handle a management command on {Topic} or send its answer: {Error}. homeCore's request gets no answer and times out",
+                    PluginId, topic, ex.Message);
             }
         }
     }
@@ -1453,8 +1494,9 @@ public sealed class PluginClient : IAsyncDisposable
         catch (Exception ex)
         {
             var total = DroppedCommand();
-            _logger.LogWarning(ex, "Command handler failed for {DeviceId}; command dropped ({Total} dropped so far)",
-                deviceId, total);
+            _logger.LogWarning(ex,
+                "Plugin {PluginId}'s OnCommand handler failed on a command for device {DeviceId}: {Error}. The command was dropped ({Total} dropped so far); the plugin carries on with the next one",
+                PluginId, deviceId, ex.Message, total);
         }
     }
 
@@ -1481,8 +1523,9 @@ public sealed class PluginClient : IAsyncDisposable
         {
             var action = Text(cmd, "action");
             var requestId = Text(cmd, "request_id");
-            _logger.LogError(ex, "A management handler failed on {Action} ({RequestId})",
-                action, requestId);
+            _logger.LogError(ex,
+                "Plugin {PluginId}'s handler for the management action {Action} (request {RequestId}) threw: {Error}. homeCore is answered with the error",
+                PluginId, action, requestId, ex.Message);
             // Throwing is how a .NET handler says what went wrong, so the
             // message goes with the reply, kept short.
             var message = ex.Message.Length > MaxFailureMessage
@@ -1551,7 +1594,9 @@ public sealed class PluginClient : IAsyncDisposable
                 // host's own ILoggerFactory, so a plugin that also logs to
                 // stdout keeps whatever level it was configured with there.
                 _logForwardMinLevel = LogForwarding.ParseLevel(level);
-                _logger.LogInformation("Management: forward log level set to {Level}", level);
+                _logger.LogInformation(
+                    "Plugin {PluginId} now forwards log lines to homeCore from level {Level}, as homeCore asked; its own log outputs keep their level",
+                    PluginId, level);
                 return new JsonObject
                 {
                     ["request_id"] = requestId,
@@ -1673,7 +1718,8 @@ public sealed class PluginClient : IAsyncDisposable
         var access = new ApiAccess(url.TrimEnd('/'), key, scopes);
         Volatile.Write(ref _apiAccess, access);
         _logger.LogInformation(
-            "homeCore granted REST access at {Url} ({Count} scopes)", access.Url, scopes.Count);
+            "homeCore gave plugin {PluginId} access to its REST API at {Url}, with scopes: {Scopes}",
+            PluginId, access.Url, scopes.Count == 0 ? "none" : string.Join(", ", scopes));
 
         if (OnApiAccess is { } hook)
         {
@@ -1684,7 +1730,9 @@ public sealed class PluginClient : IAsyncDisposable
             catch (Exception ex)
             {
                 // A plugin bug must not take down the message loop.
-                _logger.LogError(ex, "OnApiAccess failed");
+                _logger.LogError(ex,
+                    "Plugin {PluginId}'s own OnApiAccess hook threw: {Error}. The SDK still keeps the access and answers homeCore",
+                    PluginId, ex.Message);
             }
         }
         _apiAccessReady.TrySetResult(access);
@@ -1729,7 +1777,9 @@ public sealed class PluginClient : IAsyncDisposable
         catch (Exception ex)
         {
             // A plugin bug must not take down the message loop.
-            _logger.LogWarning(ex, "Action {Action} threw", action);
+            _logger.LogWarning(ex,
+                "Plugin {PluginId}'s action {Action} (request {RequestId}) threw: {Error}. homeCore is answered with the error",
+                PluginId, action, requestId, ex.Message);
             return ErrorResponse(requestId, $"action failed: {ex.Message}");
         }
     }
@@ -1784,7 +1834,9 @@ public sealed class PluginClient : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Streaming action {Action} threw", declared.Id);
+                _logger.LogWarning(ex,
+                    "Plugin {PluginId}'s streaming action {Action} (request {RequestId}) threw: {Error}. Its stream is ended with the error",
+                    PluginId, declared.Id, requestId, ex.Message);
                 failure = ex;
             }
             finally
@@ -1798,8 +1850,9 @@ public sealed class PluginClient : IAsyncDisposable
                     // Disconnected, most likely. Nothing awaits this task, so
                     // the exception would go unobserved, and the stream must
                     // not be left behind as active.
-                    _logger.LogWarning(ex, "Streaming action {Action}: its last event was not sent",
-                        declared.Id);
+                    _logger.LogWarning(ex,
+                        "Plugin {PluginId} could not send the final event of the stream for action {Action} (request {RequestId}), most likely because it is disconnected: {Error}. Whoever is watching may see no end to it",
+                        PluginId, declared.Id, requestId, ex.Message);
                 }
                 finally
                 {

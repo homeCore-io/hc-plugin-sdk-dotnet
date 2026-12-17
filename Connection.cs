@@ -336,8 +336,9 @@ internal sealed class SubscriptionAnswers
         // Once per topic: a topic already in the set was logged when it went in.
         foreach (var topic in newlyRefused)
             _logger.LogError(
-                "The broker refused this plugin's subscription: nothing on that topic will " +
-                "arrive. Check the broker's permissions for this plugin ({Topic})", topic);
+                "The broker refused this plugin's subscription to {Topic}, so nothing on that " +
+                "topic reaches the plugin; the plugin page shows a notice. Check the broker's " +
+                "permissions for this plugin", topic);
         if (notice is null) _notices.Clear(RefusedCode);
         else _notices.Raise(notice);
     }
