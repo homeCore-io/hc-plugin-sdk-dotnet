@@ -632,7 +632,9 @@ public sealed class PluginClient : IAsyncDisposable
         string deviceId, object patch, JsonElement commandPayload, string? fallbackSource = null)
     {
         var change = ChangeFromCommand(commandPayload, fallbackSource);
-        return PublishStatePartialAsync(deviceId, patch, change);
+        // Carries the command's id, so homeCore confirms that command.
+        var payload = WithCommandId(WithChangeMetadata(patch, change), commandPayload);
+        return PublishAsync(DeviceIds.DeviceTopic(deviceId, "state/partial"), payload, retain: false);
     }
 
     // ── Availability ──────────────────────────────────────────────────────
@@ -651,9 +653,13 @@ public sealed class PluginClient : IAsyncDisposable
     /// acted on it.
     /// </summary>
     /// <remarks>
-    /// Publishes <c>{"ok", "code"?, "message"?}</c> to
+    /// Publishes <c>{"ok", "code"?, "message"?, "command_id"?}</c> to
     /// the device's <c>cmd/result</c> topic (QoS 1, not retained).
-    /// homeCore matches it to the latest unconfirmed command to that device:
+    /// Pass the answered command's <paramref name="commandId"/> (read with
+    /// <see cref="CommandId"/> before queuing it): homeCore then settles
+    /// exactly that command, and ignores an answer for one it no longer waits
+    /// on. Without it, homeCore settles the oldest command to the device it
+    /// still waits on, which a late answer can get wrong.
     /// <c>ok: false</c> marks the command failed, with
     /// <paramref name="message"/> shown to the operator; <c>ok: true</c>
     /// confirms it even when the device's state did not change. Optional — a
@@ -663,12 +669,15 @@ public sealed class PluginClient : IAsyncDisposable
     /// <param name="ok">Whether the command was carried out.</param>
     /// <param name="code">Short machine-readable reason, e.g. <c>unreachable</c>.</param>
     /// <param name="message">Plain-language explanation for the operator.</param>
+    /// <param name="commandId">The answered command's id (<see cref="CommandId"/>).</param>
     public Task PublishCommandResultAsync(
-        string deviceId, bool ok, string? code = null, string? message = null)
+        string deviceId, bool ok, string? code = null, string? message = null,
+        string? commandId = null)
     {
         var result = new JsonObject { ["ok"] = ok };
         if (code is not null) result["code"] = code;
         if (message is not null) result["message"] = message;
+        if (commandId is not null) result["command_id"] = commandId;
         return PublishRawAsync(DeviceIds.DeviceTopic(deviceId, "cmd/result"), result.ToJsonString(), retain: false);
     }
 
@@ -2115,14 +2124,53 @@ public sealed class PluginClient : IAsyncDisposable
         if (change is null) return payload;
 
         // Serialize payload to JsonNode, inject _hc.change, return.
+        // Into the patch's own _hc, if it has one: replacing it lost a
+        // removal list (_hc.remove) sent with a change.
         var node = JsonSerializer.SerializeToNode(payload);
         if (node is JsonObject obj)
         {
-            var hc = new JsonObject { ["change"] = JsonNode.Parse(change.ToJsonString()) };
-            obj["_hc"] = hc;
+            if (obj["_hc"] is not JsonObject hc)
+            {
+                hc = new JsonObject();
+                obj["_hc"] = hc;
+            }
+            hc["change"] = JsonNode.Parse(change.ToJsonString());
             return obj;
         }
         return payload;
+    }
+
+    /// <summary>
+    /// A command's own id, <c>_hc.command_id</c>, as homeCore stamped it;
+    /// <c>null</c> for a command from a homeCore older than command ids. Read
+    /// it before queuing the command, and pass it to
+    /// <see cref="PublishCommandResultAsync"/>, so homeCore settles exactly
+    /// this command.
+    /// </summary>
+    public static string? CommandId(JsonElement command) =>
+        command.ValueKind == JsonValueKind.Object
+        && command.TryGetProperty("_hc", out var hc)
+        && hc.ValueKind == JsonValueKind.Object
+        && hc.TryGetProperty("command_id", out var id)
+        && id.ValueKind == JsonValueKind.String
+            ? id.GetString()
+            : null;
+
+    /// <summary><paramref name="payload"/> carrying the command's id in
+    /// <c>_hc</c>, so homeCore ties the state to that command.</summary>
+    private static object WithCommandId(object payload, JsonElement command)
+    {
+        var id = CommandId(command);
+        if (id is null) return payload;
+        var node = payload as JsonNode ?? JsonSerializer.SerializeToNode(payload);
+        if (node is not JsonObject obj) return payload;
+        if (obj["_hc"] is not JsonObject hc)
+        {
+            hc = new JsonObject();
+            obj["_hc"] = hc;
+        }
+        hc["command_id"] = id;
+        return obj;
     }
 
     /// <summary>Extract _hc.command metadata from an inbound command payload.</summary>
