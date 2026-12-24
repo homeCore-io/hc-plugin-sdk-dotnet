@@ -462,4 +462,22 @@ public class ConnectionTests
             """{"ok":false,"code":"unreachable","message":"The bridge did not answer."}""",
             published[1].Payload);
     }
+
+    [Fact]
+    public async Task ACommandResultNamesItsCommand()
+    {
+        var c = Client("plugin.result_test");
+        var published = new List<(string Topic, string Payload, bool Retain)>();
+        c.PublishSink = (t, p, r) => { published.Add((t, p, r)); return Task.CompletedTask; };
+        var cmd = JsonDocument.Parse("""{"on":true,"_hc":{"command_id":"c-1"}}""").RootElement;
+        Assert.Equal("c-1", PluginClient.CommandId(cmd));
+        Assert.Null(PluginClient.CommandId(JsonDocument.Parse("""{"on":true}""").RootElement));
+        await c.PublishCommandResultAsync("light.01", false, "busy", commandId: PluginClient.CommandId(cmd));
+        Assert.Equal("""{"ok":false,"code":"busy","command_id":"c-1"}""", published[0].Payload);
+        await c.PublishStatePartialForCommandAsync(
+            "light.01", new JsonObject { ["on"] = true, ["_hc"] = new JsonObject { ["remove"] = new JsonArray("x") } }, cmd);
+        var partial = JsonNode.Parse(published[1].Payload)!;
+        Assert.Equal("c-1", (string?)partial["_hc"]!["command_id"]);
+        Assert.Equal("x", (string?)partial["_hc"]!["remove"]![0]);
+    }
 }
