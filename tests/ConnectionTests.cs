@@ -464,6 +464,16 @@ public class ConnectionTests
     }
 
     [Fact]
+    public void ACommandIsGivenWithoutHomeCoresOwnKeys()
+    {
+        var cmd = JsonDocument.Parse("""{"on":true,"brightness_pct":40,"_hc":{"command_id":"c-1"},"correlation_id":"r-1"}""").RootElement;
+        var fields = PluginClient.CommandFields(cmd);
+        Assert.Equal(new[] { "brightness_pct", "on" }, fields.Keys.OrderBy(k => k));
+        Assert.True(fields["on"].GetBoolean());
+        Assert.Empty(PluginClient.CommandFields(JsonDocument.Parse("[1]").RootElement));
+    }
+
+    [Fact]
     public async Task ACommandResultNamesItsCommand()
     {
         var c = Client("plugin.result_test");
