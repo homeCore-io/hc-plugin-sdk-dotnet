@@ -203,7 +203,7 @@ public sealed class PluginClient : IAsyncDisposable
     private LogLevel _logForwardMinLevel = LogLevel.Information;
 
     /// <summary>This SDK's version, reported in every heartbeat.</summary>
-    public const string SdkVersion = "0.4.16";
+    public const string SdkVersion = "0.4.17";
 
     /// <summary>
     /// The wire protocol this SDK speaks, which is core's hc-types version.
@@ -2155,6 +2155,30 @@ public sealed class PluginClient : IAsyncDisposable
         && id.ValueKind == JsonValueKind.String
             ? id.GetString()
             : null;
+
+    /// <summary>
+    /// The keys homeCore adds to every command for its own bookkeeping:
+    /// <c>_hc</c> (who sent it, and the command's id) and
+    /// <c>correlation_id</c>. They are not device attributes.
+    /// </summary>
+    public static readonly IReadOnlyList<string> CommandMetadataKeys = new[] { "_hc", "correlation_id" };
+
+    /// <summary>
+    /// What a command asks of the device: its properties without homeCore's
+    /// own keys (<see cref="CommandMetadataKeys"/>). Use this, not the raw
+    /// payload, when looking for keys the device cannot take or when passing
+    /// a command on to a device; otherwise the plugin complains about every
+    /// command. Read <see cref="CommandId"/> from the raw payload first.
+    /// Empty for anything that is not an object.
+    /// </summary>
+    public static Dictionary<string, JsonElement> CommandFields(JsonElement command)
+    {
+        var fields = new Dictionary<string, JsonElement>();
+        if (command.ValueKind != JsonValueKind.Object) return fields;
+        foreach (var p in command.EnumerateObject())
+            if (!CommandMetadataKeys.Contains(p.Name)) fields[p.Name] = p.Value.Clone();
+        return fields;
+    }
 
     /// <summary><paramref name="payload"/> carrying the command's id in
     /// <c>_hc</c>, so homeCore ties the state to that command.</summary>
