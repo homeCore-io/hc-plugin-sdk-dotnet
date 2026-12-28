@@ -6,43 +6,10 @@ Write a [homeCore](https://github.com/homeCore-io/homeCore) plugin in .NET.
 
 Create a `PluginClient`, say what your devices are, handle commands. The SDK
 covers the MQTT connection, registration, the management protocol, notices,
-alerts, and capability actions.
+alerts, capability actions and the plugin's own screens.
 
-## Installing
-
-Targets **net10.0**, so it runs on .NET 10 and later.
-
-### Working inside the homeCore workspace
-
-This is the normal case today. If you cloned the whole workspace — `core/`,
-`plugins/`, `sdks/` side by side — install from the checkout. Your plugin then
-picks up SDK edits with no commit, tag, or reinstall in between, which is what
-you want while developing the two together.
-
-```bash
-# from your plugin's directory, e.g. plugins/hc-mything/
-dotnet add reference ../../sdks/hc-plugin-sdk-dotnet/HomeCoreSdk.csproj
-```
-
-A project reference builds the SDK from source as part of your build, so an
-edit in `sdks/hc-plugin-sdk-dotnet` takes effect on the next `dotnet build`.
-
-### From a release
-
-Nothing is published to NuGet yet, and NuGet can't install from git, so install
-from the GitHub tag: clone it beside your plugin's project and add a project
-reference.
-
-```bash
-# from the folder that holds your plugin's project folder
-git clone --branch v0.4.6 https://github.com/homeCore-io/hc-plugin-sdk-dotnet
-cd hc-mylight
-dotnet add reference ../hc-plugin-sdk-dotnet/HomeCoreSdk.csproj
-```
-
-Keep your project in its own folder beside the SDK's, never inside it: the
-SDK's project file compiles every `.cs` file under its folder, so a plugin
-created there gets built into the library.
+The guide for plugin authors is at
+https://homecore.io/docs/plugins/developing-plugins
 
 ## Your first plugin
 
@@ -131,6 +98,42 @@ config editor edits that same file.
 `PluginOptions` left unset fall back to the `HC_BROKER_HOST` /
 `HC_BROKER_PORT` / `HC_PLUGIN_PASSWORD` environment variables, which are for
 running a plugin by hand without a config file.
+
+## Installing
+
+Targets **net10.0**, so it runs on .NET 10 and later.
+
+### Working inside the homeCore workspace
+
+If you cloned the whole workspace (`core/`, `plugins/`, `sdks/` side by
+side, with `hc-scripts/workspace-clone.sh`), install from the checkout. Your
+plugin then picks up SDK edits with no commit, tag or reinstall in between,
+which is what you want while developing the two together.
+
+```bash
+# from your plugin's directory, e.g. plugins/hc-mything/
+dotnet add reference ../../sdks/hc-plugin-sdk-dotnet/HomeCoreSdk.csproj
+```
+
+A project reference builds the SDK from source as part of your build, so an
+edit in `sdks/hc-plugin-sdk-dotnet` takes effect on the next `dotnet build`.
+
+### From a release
+
+Nothing is published to NuGet yet, and NuGet can't install from git, so install
+from the GitHub tag: clone it beside your plugin's project and add a project
+reference.
+
+```bash
+# from the folder that holds your plugin's project folder
+git clone --branch v0.4.17 https://github.com/homeCore-io/hc-plugin-sdk-dotnet
+cd hc-mylight
+dotnet add reference ../hc-plugin-sdk-dotnet/HomeCoreSdk.csproj
+```
+
+Keep your project in its own folder beside the SDK's, never inside it: the
+SDK's project file compiles every `.cs` file under its folder, so a plugin
+created there gets built into the library.
 
 ## How a plugin fits into homeCore
 
@@ -316,27 +319,39 @@ command away (a full queue, a device that isn't ready). The SDK counts one
 itself when an `OnCommand` handler throws; it logs the exception and carries on.
 
 **Command results.** Once you have acted on a command, you can say how it
-went. homeCore matches the result to the latest unconfirmed command to that
-device: `ok: false` marks the command failed and shows your message to the
-operator, `ok: true` confirms it even when no state changed. It is optional;
-a state update after the command confirms it too.
+went: `ok: false` marks the command failed and shows your message to the
+operator, `ok: true` confirms it even when no state changed. Pass the id of
+the command you are answering (`commandId: PluginClient.CommandId(payload)`)
+and homeCore settles exactly that command. Without it, homeCore settles the
+oldest command to the device it still waits on, which a late answer can get
+wrong. A result is optional; a state update after the command confirms it too.
 
 ```csharp
 client.OnCommand += async (deviceId, payload) =>
 {
+    var id = PluginClient.CommandId(payload);
     try { await hub.SendAsync(deviceId, payload); }
     catch (HubUnreachableException)
     {
         await client.PublishCommandResultAsync(deviceId, false,
-            code: "unreachable", message: "The hub did not answer.");
+            code: "unreachable", message: "The hub did not answer.", commandId: id);
         return;
     }
-    await client.PublishCommandResultAsync(deviceId, true);
+    await client.PublishCommandResultAsync(deviceId, true, commandId: id);
 };
 ```
 
 It goes to the device's `cmd/result` topic as
-`{"ok": bool, "code"?: string, "message"?: string}`, QoS 1, not retained.
+`{"ok": bool, "code"?: string, "message"?: string, "command_id"?: string}`,
+QoS 1, not retained.
+
+**homeCore's own keys.** Every command carries two keys homeCore adds for its
+own bookkeeping: `_hc` (who sent it, and the command's id) and
+`correlation_id`. They are not device settings.
+`PluginClient.CommandFields(payload)` gives the command without them (the list
+is `PluginClient.CommandMetadataKeys`). Use it before passing a command on to
+a device, or before reporting keys the device does not take; otherwise the
+plugin complains about every command.
 
 ## Management: heartbeat, config, actions
 
@@ -855,12 +870,13 @@ Almost everything the Rust SDK does is here: registration, state, availability, 
 management protocol, notices, alerts, capability actions including streaming,
 cross-device state subscription, log forwarding, and the plugin's own screens.
 
-One thing is Rust-only so far: **files sent to an action** (`POST
+One thing is in the Rust and Node.js SDKs only so far: **files sent to an action** (`POST
 /plugins/{id}/upload/{action}`, which the Rust SDK receives as `upload_chunk`
 pieces and hands the action as `file_path`).
 
-The whole process of building a plugin — screens and cards included — is in
-the homeCore repository's `docs/plugin-development.md`.
+The whole process of building a plugin, screens and cards included, is in
+the homeCore repository's `docs/plugin-development.md` and on the docs site:
+https://homecore.io/docs/plugins/developing-plugins
 
 ## Development
 
