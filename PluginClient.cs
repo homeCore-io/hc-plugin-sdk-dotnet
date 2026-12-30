@@ -191,6 +191,9 @@ public sealed class PluginClient : IAsyncDisposable
     // The alerts last set, by topic, said again on every connect.
     private readonly AlertTracker _alerts = new();
 
+    // Publishes a failed connection took with it, sent again on the next one.
+    private readonly Unsent _unsent;
+
     // The plugin's own screens, when it carries them: what the manifest
     // declares, and the folder the files are served from.
     private PluginUi? _ui;
@@ -420,6 +423,7 @@ public sealed class PluginClient : IAsyncDisposable
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? NullLogger.Instance;
         _devices = new DeviceTracker(_logger);
+        _unsent = new Unsent(_options.PluginId, _logger);
 
         var factory = new MqttFactory();
         _mqtt = factory.CreateMqttClient();
@@ -505,7 +509,17 @@ public sealed class PluginClient : IAsyncDisposable
             .WithTcpServer(_options.EffectiveBrokerHost, _options.EffectiveBrokerPort)
             .WithClientId(_options.PluginId)
             .WithCleanSession(true)
-            .WithKeepAlivePeriod(TimeSpan.FromSeconds(30));
+            .WithKeepAlivePeriod(TimeSpan.FromSeconds(30))
+            // What the broker says for this plugin when its connection ends
+            // without a goodbye: the same retained "offline" on its status
+            // topic that StopAsync publishes. Without it, a plugin that was
+            // killed, crashed, or lost its network read as running, its
+            // devices online, until its heartbeats were missed. The next
+            // heartbeat after it reconnects says it is back.
+            .WithWillTopic($"homecore/plugins/{_options.PluginId}/status")
+            .WithWillPayload("offline")
+            .WithWillQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+            .WithWillRetain(true);
 
         var password = _options.EffectivePassword;
         if (!string.IsNullOrEmpty(password))
@@ -1186,6 +1200,10 @@ public sealed class PluginClient : IAsyncDisposable
     private async Task StopOnceAsync()
     {
         _closing = true;
+        if (_unsent.Count is > 0 and var unsent)
+            _logger.LogWarning(
+                "Plugin {PluginId} is stopping with {Count} messages it could not send while it had no connection to homeCore's broker. They are not sent; homeCore does not get them",
+                PluginId, unsent);
         if (OnStop is { } hook)
         {
             try
@@ -1366,6 +1384,9 @@ public sealed class PluginClient : IAsyncDisposable
         _logger.LogInformation(
             "Plugin {PluginId} reconnected to homeCore's broker at {Host}:{Port}; subscribing to its topics again and republishing its alerts",
             PluginId, _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
+        // What the last connection failed with goes first. Not awaited: while
+        // any of it is held, what follows joins the line behind it.
+        FlushUnsent();
         try
         {
             await AfterConnectAsync(CancellationToken.None);
@@ -1478,9 +1499,10 @@ public sealed class PluginClient : IAsyncDisposable
                 var bytes = e.ApplicationMessage.PayloadSegment;
                 var cmd = JsonDocument.Parse(bytes).RootElement;
                 var response = await HandleManagementCommandAsync(cmd);
-                await PublishAsync(
-                    $"homecore/plugins/{PluginId}/manage/response",
-                    response,
+                var responseTopic = $"homecore/plugins/{PluginId}/manage/response";
+                await PublishRawAsync(
+                    responseTopic,
+                    ManagementResponseThatFits(responseTopic, response),
                     retain: false);
             }
             catch (Exception ex)
@@ -1548,6 +1570,28 @@ public sealed class PluginClient : IAsyncDisposable
             o.ValueKind == JsonValueKind.Object
             && o.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String
                 ? v.GetString() ?? "" : "";
+    }
+
+    /// <summary>
+    /// The answer to a management command as the text to publish on
+    /// <paramref name="topic"/>. One too large for homeCore's broker (a
+    /// handler returning a whole file) is replaced by an error saying so, so
+    /// whoever asked hears why instead of waiting out a timeout.
+    /// </summary>
+    internal string ManagementResponseThatFits(string topic, JsonObject response)
+    {
+        var json = response.ToJsonString();
+        var length = Encoding.UTF8.GetByteCount(json);
+        if (Fits(topic, length)) return json;
+        _logger.LogError(
+            "Not sending plugin {PluginId}'s answer to a management command on {Topic}: at {Size} bytes it is more than homeCore's broker accepts ({Limit}), and would cost the connection. Whoever asked gets an error instead; the plugin must answer with less",
+            PluginId, topic, WireSize(topic, length), MaxPublishBytes);
+        var requestId = response["request_id"] is JsonValue id && id.TryGetValue<string>(out var text)
+            ? text : "";
+        return ErrorResponse(
+            requestId,
+            $"the plugin's answer is {length} bytes, more than homeCore's broker accepts ({MaxPublishBytes}); it was not sent")
+            .ToJsonString();
     }
 
     /// <summary>How much of an exception's message a failure reply carries.</summary>
@@ -1941,7 +1985,42 @@ public sealed class PluginClient : IAsyncDisposable
         var diagnostics = Diagnostics;
         if (diagnostics.Count > 0)
             payload["diagnostics"] = diagnostics;
-        await PublishAsync($"homecore/plugins/{PluginId}/heartbeat", payload, retain: false);
+        var topic = $"homecore/plugins/{PluginId}/heartbeat";
+        var json = payload.ToJsonString();
+        if (!HeartbeatFits(topic, Encoding.UTF8.GetByteCount(json)))
+        {
+            payload["notices"] = new JsonArray();
+            json = payload.ToJsonString();
+        }
+        // Not held when there is no connection: a heartbeat says the plugin
+        // is alive now, and an old one sent later says nothing.
+        await PublishRawAsync(topic, json, retain: false, hold: false);
+    }
+
+    // Whether the last heartbeat was too large, so it is said once.
+    private bool _heartbeatTooLarge;
+
+    /// <summary>
+    /// Whether a heartbeat of <paramref name="length"/> bytes fits in a
+    /// message. A heartbeat carries every notice the plugin has raised, so
+    /// enough long ones made it too large for the broker, which hangs up on
+    /// such a message, at every beat. Said once when it stops fitting and once
+    /// when it fits again, not at every beat.
+    /// </summary>
+    private bool HeartbeatFits(string topic, int length)
+    {
+        var size = WireSize(topic, length);
+        var fits = size <= MaxPublishBytes;
+        if (!fits && !_heartbeatTooLarge)
+            _logger.LogError(
+                "Not sending a heartbeat of {Size} bytes on {Topic}: homeCore's broker accepts at most {Limit}, and a larger one would cost the connection. The plugin's notices are what make it this large; heartbeats go out without them, so homeCore shows none of this plugin's notices, until they fit again",
+                size, topic, MaxPublishBytes);
+        else if (fits && _heartbeatTooLarge)
+            _logger.LogInformation(
+                "Heartbeats on {Topic} fit in a message again ({Size} bytes) and carry the plugin's notices as before",
+                topic, size);
+        _heartbeatTooLarge = !fits;
+        return fits;
     }
 
     /// <summary>
@@ -1954,10 +2033,19 @@ public sealed class PluginClient : IAsyncDisposable
     private async Task PublishCapabilitiesAsync()
     {
         if (BuildManifest() is not { } manifest) return;
-        await PublishRawInternalAsync(
-            $"homecore/plugins/{PluginId}/capabilities",
-            manifest.ToJsonString(),
-            retain: true);
+        try
+        {
+            await PublishRawInternalAsync(
+                $"homecore/plugins/{PluginId}/capabilities",
+                manifest.ToJsonString(),
+                retain: true);
+        }
+        catch (PublishTooLargeException)
+        {
+            // Said, naming the topic and the sizes. Sending it would cost
+            // the connection, on every reconnect; the plugin carries on
+            // without its actions and screens in homeCore until it fits.
+        }
     }
 
     /// <summary>
@@ -2054,9 +2142,10 @@ public sealed class PluginClient : IAsyncDisposable
 
         try
         {
+            var topic = $"homecore/plugins/{PluginId}/logs";
             var msg = new MqttApplicationMessageBuilder()
-                .WithTopic($"homecore/plugins/{PluginId}/logs")
-                .WithPayload(Encoding.UTF8.GetBytes(line.ToJsonString()))
+                .WithTopic(topic)
+                .WithPayload(LogLineThatFits(topic, line))
                 .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtMostOnce)
                 .WithRetainFlag(false)
                 .Build();
@@ -2066,6 +2155,31 @@ public sealed class PluginClient : IAsyncDisposable
         {
             // Never let logging take down the caller.
         }
+    }
+
+    /// <summary>How much of a line's message is kept when the whole line is too large.</summary>
+    internal const int CutLogMessageChars = 4000;
+
+    /// <summary>
+    /// The line as the bytes to publish on <paramref name="topic"/>. A line
+    /// too large for homeCore's broker (a plugin logging a whole response
+    /// body) is cut instead of sent as it is, which would cost the
+    /// connection: the start of its message, without its fields, and a note
+    /// of how large it was. Nothing is logged about it from here, because
+    /// this runs inside the logger; the note in the line is the record.
+    /// </summary>
+    internal static byte[] LogLineThatFits(string topic, JsonObject line)
+    {
+        var bytes = Encoding.UTF8.GetBytes(line.ToJsonString());
+        if (Fits(topic, bytes.Length)) return bytes;
+        var message = line["message"]?.GetValue<string>() ?? "";
+        var start = message.Length > CutLogMessageChars ? message[..CutLogMessageChars] : message;
+        // Not half of a character that takes two.
+        if (start.Length > 0 && char.IsHighSurrogate(start[^1])) start = start[..^1];
+        line["message"] =
+            $"{start}… (cut: this log line was {WireSize(topic, bytes.Length)} bytes, more than the {MaxPublishBytes} homeCore's broker accepts; the plugin's own log has all of it)";
+        line.Remove("fields");
+        return Encoding.UTF8.GetBytes(line.ToJsonString());
     }
 
     /// <summary>
@@ -2098,20 +2212,115 @@ public sealed class PluginClient : IAsyncDisposable
         return PublishRawAsync(topic, json, retain);
     }
 
-    private async Task PublishRawAsync(string topic, string payload, bool retain)
+    /// <summary>
+    /// The largest MQTT message this client sends, counted as the whole
+    /// packet. Matches homeCore's broker, which hangs up on a client that
+    /// sends a larger one. Publishing more throws
+    /// <see cref="PublishTooLargeException"/> and sends nothing.
+    /// </summary>
+    public const int MaxPublishBytes = 256 * 1024;
+
+    /// <summary>
+    /// A publish of <paramref name="payloadLength"/> bytes to
+    /// <paramref name="topic"/> as a packet: with its fixed header (at most
+    /// 5), topic length (2) and packet id (2).
+    /// </summary>
+    internal static int WireSize(string topic, int payloadLength) =>
+        payloadLength + Encoding.UTF8.GetByteCount(topic) + 9;
+
+    /// <summary>Whether such a publish fits under <see cref="MaxPublishBytes"/>.</summary>
+    internal static bool Fits(string topic, int payloadLength) =>
+        WireSize(topic, payloadLength) <= MaxPublishBytes;
+
+    /// <summary>
+    /// Refuse a publish that does not fit: say so, naming the topic and the
+    /// sizes, and throw, so nothing hands the broker a message it hangs up
+    /// on, which costs the connection and everything sent with it.
+    /// </summary>
+    internal void CheckFits(string topic, int payloadLength)
     {
+        if (Fits(topic, payloadLength)) return;
+        var size = WireSize(topic, payloadLength);
+        _logger.LogError(
+            "Not sending a message of {Size} bytes on {Topic}: homeCore's broker accepts at most {Limit}, and a larger one would cost the connection. The caller gets an error; the message must be made smaller",
+            size, topic, MaxPublishBytes);
+        throw new PublishTooLargeException(topic, size);
+    }
+
+    /// <summary>
+    /// Whether a publish that cannot go out now is kept for the next
+    /// connection: only once the plugin has connected, when a lost connection
+    /// is reconnected on its own, and not while it is stopping.
+    /// </summary>
+    private bool HoldsUnsent => _mqttOptions is not null && !_closing;
+
+    /// <summary>Send what is held, if there is a connection to send it on.</summary>
+    private void FlushUnsent()
+    {
+        if (_closing || !_mqtt.IsConnected) return;
+        _ = _unsent.FlushAsync(SendAsync, () => _mqtt.IsConnected && !_closing);
+    }
+
+    /// <summary>How many publishes wait for the next connection, for tests.</summary>
+    internal int UnsentCount => _unsent.Count;
+
+    private Task SendAsync(Unsent.Held held)
+    {
+        var msg = new MqttApplicationMessageBuilder()
+            .WithTopic(held.Topic)
+            .WithPayload(held.Payload)
+            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
+            .WithRetainFlag(held.Retain)
+            .Build();
+        return _mqtt.PublishAsync(msg);
+    }
+
+    /// <summary>
+    /// Publish at QoS 1. Too large for the broker, it throws and sends
+    /// nothing. With no connection, or when the connection fails before the
+    /// broker has acknowledged it, the message is held and sent on the next
+    /// connection, in order (see <see cref="Unsent"/>), unless
+    /// <paramref name="hold"/> is false; the task then completes without it
+    /// having reached the broker.
+    /// </summary>
+    private async Task PublishRawAsync(string topic, string payload, bool retain, bool hold = true)
+    {
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        CheckFits(topic, bytes.Length);
         if (PublishSink is not null)
         {
             await PublishSink(topic, payload, retain);
             return;
         }
-        var msg = new MqttApplicationMessageBuilder()
-            .WithTopic(topic)
-            .WithPayload(Encoding.UTF8.GetBytes(payload))
-            .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
-            .WithRetainFlag(retain)
-            .Build();
-        await _mqtt.PublishAsync(msg);
+        var held = new Unsent.Held(_unsent.NextSeq(), topic, bytes, retain);
+        if (hold && HoldsUnsent)
+        {
+            if (!_mqtt.IsConnected)
+            {
+                _unsent.Add(held);
+                // Connected in between: nothing else would send it.
+                FlushUnsent();
+                return;
+            }
+            // Something older is still waiting: behind it, not ahead.
+            if (_unsent.AddIfHolding(held))
+            {
+                FlushUnsent();
+                return;
+            }
+        }
+        try
+        {
+            await SendAsync(held);
+        }
+        catch (Exception) when (hold && HoldsUnsent && !_mqtt.IsConnected)
+        {
+            // The connection failed with this sent and not acknowledged. The
+            // broker may have it; sent again, homeCore gets it at least once.
+            held.Sent = 1;
+            _unsent.Add(held);
+            FlushUnsent();
+        }
     }
 
     private Task ClearRetainedAsync(string topic) =>
@@ -2233,4 +2442,25 @@ public sealed class PluginClient : IAsyncDisposable
 
     private static string Escape(string s) =>
         s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+}
+
+/// <summary>
+/// A message was not published because it is larger than homeCore's broker
+/// accepts (<see cref="PluginClient.MaxPublishBytes"/>): the broker hangs up
+/// on a client that sends one. Nothing was sent; make the message smaller.
+/// </summary>
+public sealed class PublishTooLargeException : InvalidOperationException
+{
+    public PublishTooLargeException(string topic, int size)
+        : base($"{topic}: {size} bytes is more than homeCore's broker accepts ({PluginClient.MaxPublishBytes})")
+    {
+        Topic = topic;
+        Size = size;
+    }
+
+    /// <summary>The topic the message was for.</summary>
+    public string Topic { get; }
+
+    /// <summary>The message's size as an MQTT packet, in bytes.</summary>
+    public int Size { get; }
 }

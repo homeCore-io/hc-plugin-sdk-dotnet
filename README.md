@@ -234,7 +234,9 @@ If the broker connection is lost after `ConnectAsync` succeeded (homeCore
 restarted, the network dropped), the SDK reconnects on its own, as the Python
 and Node.js SDKs do:
 
-1. `OnDisconnected` fires. Publishes fail until the connection is back.
+1. `OnDisconnected` fires. The broker says the plugin is `offline` (its
+   Last Will), the same as when it stops. Publishes made meanwhile do not
+   fail: they are held and sent once the connection is back.
 2. The SDK tries again after 1 second, doubling the wait up to 30 seconds.
    `RunAsync()` keeps waiting meanwhile.
 3. Once connected, it subscribes again to your devices' commands and the
@@ -242,6 +244,20 @@ and Node.js SDKs do:
    `OnConnected`, so the plugin registers its devices and calls
    `EnableManagementAsync` as it did the first time. That replaces the
    heartbeat loop, so there is still exactly one.
+
+What the connection failed with is not lost. A publish made while there is no
+connection, or sent and not yet acknowledged when it failed, goes out on the
+next one, oldest first and before anything newer. A retained topic (state,
+availability, alerts) keeps only its latest message, at most 1024 are held
+(the oldest go first, and the log says so), and a message that fails 3 times
+on the wire is dropped and logged. Heartbeats and forwarded log lines are not
+held. Messages still held when the plugin stops are not sent.
+
+A message larger than homeCore's broker accepts (`PluginClient.MaxPublishBytes`,
+256 KiB with its topic) is not sent: the publish throws
+`PublishTooLargeException` and the log names the topic. A heartbeat that large
+goes out without its notices, a management answer becomes an error for whoever
+asked, and a forwarded log line is cut.
 
 ```csharp
 client.OnDisconnected += () =>
