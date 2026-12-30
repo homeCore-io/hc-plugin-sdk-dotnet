@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Globalization;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 
@@ -198,13 +199,20 @@ public sealed class StreamContext
             throw new StreamTerminatedException(
                 $"stream {RequestId} already terminated; cannot emit {ev["stage"]}");
 
-        if (terminal) Volatile.Write(ref _terminal, 1);
-
         ev["request_id"] = RequestId;
         ev["ts"] = NextTs();
+        var json = ev.ToJsonString();
+        // An event too large for the broker is refused here (logged, and
+        // thrown to the action), not sent: it would cost the connection and
+        // the rest of the stream. Before the stream counts as ended, so a
+        // final event that is refused still leaves the SDK's own to be sent.
+        _plugin.CheckFits(Topic, Encoding.UTF8.GetByteCount(json));
+
+        if (terminal) Volatile.Write(ref _terminal, 1);
+
         // Retained, so a UI that subscribes mid-action sees the latest frame
         // rather than an empty screen until the next one.
-        await _plugin.PublishRawInternalAsync(Topic, ev.ToJsonString(), retain: true);
+        await _plugin.PublishRawInternalAsync(Topic, json, retain: true);
     }
 
     /// <summary>
@@ -231,6 +239,9 @@ public sealed class StreamContext
         }
     }
 
+    /// <summary>How much of a failure's message the final event keeps when it is too large.</summary>
+    internal const int CutMessageChars = 2000;
+
     /// <summary>
     /// Guarantee exactly one terminal stage, then clear the retained topic.
     /// </summary>
@@ -242,17 +253,28 @@ public sealed class StreamContext
     {
         if (Interlocked.CompareExchange(ref _terminal, 1, 0) == 0)
         {
-            var ev = new JsonObject
+            var message = error is null
+                ? "plugin dropped stream without emitting a terminal stage"
+                : $"plugin action failed: {error.Message}";
+            string Event(string text) => new JsonObject
             {
                 ["stage"] = "error",
                 ["request_id"] = RequestId,
                 ["ts"] = NextTs(),
-                ["message"] = error is null
-                    ? "plugin dropped stream without emitting a terminal stage"
-                    : $"plugin action failed: {error.Message}",
+                ["message"] = text,
                 ["data"] = new JsonObject { ["reason"] = "plugin_dropped_stream" },
-            };
-            await _plugin.PublishRawInternalAsync(Topic, ev.ToJsonString(), retain: true);
+            }.ToJsonString();
+            var json = Event(message);
+            // An exception can carry a whole response body. The stream must
+            // still end, so the message is cut to what the broker accepts.
+            if (!PluginClient.Fits(Topic, Encoding.UTF8.GetByteCount(json)))
+            {
+                var start = message[..Math.Min(message.Length, CutMessageChars)];
+                if (start.Length > 0 && char.IsHighSurrogate(start[^1])) start = start[..^1];
+                json = Event(
+                    $"{start}… (cut: the whole message was {Encoding.UTF8.GetByteCount(message)} bytes, more than homeCore's broker accepts)");
+            }
+            await _plugin.PublishRawInternalAsync(Topic, json, retain: true);
         }
 
         // An empty retained payload deletes the retained frame, so a subscriber
