@@ -76,6 +76,34 @@ public class PluginClientTests
         finally { File.Delete(path); }
     }
 
+    // The text was written straight over the file, with nothing to keep it
+    // apart from homeCore's own edit of the same file: a reader could see
+    // half of it, and one of two changes could be lost. It waits for the lock
+    // both sides use, and the file is a new one moved into place.
+    [Fact]
+    public async Task SetConfigWaitsForTheLockAndMovesTheFileIntoPlace()
+    {
+        var dir = Directory.CreateTempSubdirectory("hcsdk-setcfg-").FullName;
+        var path = Path.Combine(dir, "config.toml");
+        try
+        {
+            File.WriteAllText(path, "[demo]\nvalue = 42\n");
+            var c = NewClient();
+            SetMgmt(c, new ManagementOptions { ConfigPath = path });
+            File.WriteAllText(ConfigFile.LockPath(path), "pid=1 at_ms=1 id=00000000000000aa\n");
+            var save = Manage(
+                c, """{"action":"set_config","request_id":"r1","config":"[demo]\nvalue = 99\n"}""");
+            await Task.Delay(200);
+            Assert.False(save.IsCompleted, "the save did not wait for the lock");
+            Assert.Equal("[demo]\nvalue = 42\n", File.ReadAllText(path));
+            File.Delete(ConfigFile.LockPath(path));
+            Assert.Equal("ok", (await save)["status"]!.GetValue<string>());
+            Assert.Equal("[demo]\nvalue = 99\n", File.ReadAllText(path));
+            Assert.Equal(new[] { path }, Directory.GetFileSystemEntries(dir));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
     [Fact]
     public async Task SetConfigWritesTheStringForm()
     {

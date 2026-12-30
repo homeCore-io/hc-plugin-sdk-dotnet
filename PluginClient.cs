@@ -1736,9 +1736,14 @@ public sealed class PluginClient : IAsyncDisposable
                 + "or edit the raw form instead");
         }
 
+        // With the lock homeCore takes for its own edits of this file, and
+        // moved into place whole: written straight over the file, this could
+        // land between homeCore's read and its write and be undone, and a
+        // reader could see half of it.
         try
         {
-            await File.WriteAllTextAsync(path, cfg.GetString()!);
+            using (await ConfigFile.LockAsync(path, _logger))
+                ConfigFile.Write(path, cfg.GetString()!, _logger);
             return Ok(requestId);
         }
         catch (Exception ex)
