@@ -136,6 +136,119 @@ public class DeviceHeartbeatTests
         await Register(c, "devbeat.b");
         Assert.False(c.DeviceBeatPending);
         await Task.Delay(MaxWait + Quiet + Quiet);
+        // Only the one that says it is stopping.
+        var only = Assert.Single(Beats(said));
+        Assert.True(only["stopping"]!.GetValue<bool>());
+    }
+
+    // ── the stopping heartbeat ───────────────────────────────────────────
+
+    [Fact]
+    public async Task AStoppingPluginSendsOneLastHeartbeatBeforeItsOfflineAndNoneAfter()
+    {
+        var (c, said) = Client();
+        await using var _ = c;
+        await Register(c, "devbeat.a");
+        await c.PublishHeartbeatAsync(); // an ordinary beat
+        Assert.Null(Assert.Single(Beats(said))["stopping"]);
+
+        await c.StopAsync();
+        List<string> topics;
+        lock (said) topics = said.Select(s => s[..s.IndexOf(' ')]).ToList();
+        Assert.Equal(new[]
+        {
+            "homecore/devices/devbeat/a/availability",
+            "homecore/plugins/plugin.devbeat/heartbeat",
+            "homecore/plugins/plugin.devbeat/status",
+        }, topics.TakeLast(3));
+        var beats = Beats(said);
+        Assert.Equal(2, beats.Count);
+        Assert.True(beats[1]["stopping"]!.GetValue<bool>());
+        Assert.Equal(1, beats[1]["device_count"]!.GetValue<int>());
+        Assert.Equal(ConnectionHealth.InstanceId, beats[1]["instance_id"]!.GetValue<string>());
+        Assert.Equal(Environment.ProcessId, beats[1]["pid"]!.GetValue<int>());
+
+        // Nothing follows it: not a regular beat, a notice's or a device's.
+        await c.PublishHeartbeatAsync();
+        c.Notices.Raise(PluginNotice.Error("d", "m"));
+        await Register(c, "devbeat.b");
+        await c.StopAsync(); // a second stop says nothing again
+        await Task.Delay(MaxWait + Quiet + Quiet);
+        Assert.Equal(2, Beats(said).Count);
+    }
+
+    [Fact]
+    public async Task AHeartbeatBeingSentWhenStopBeginsGoesOutBeforeTheStoppingOne()
+    {
+        var (c, said) = Client();
+        await using var _ = c;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = true;
+        c.PublishSink = async (t, p, r) =>
+        {
+            if (t.EndsWith("/heartbeat", StringComparison.Ordinal) && first)
+            {
+                first = false;
+                entered.SetResult();
+                await release.Task;
+            }
+            lock (said) said.Add($"{t} {p}");
+        };
+        var beating = c.PublishHeartbeatAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var stopping = c.StopAsync();
+        await Task.Delay(50);
+        release.SetResult();
+        await beating.WaitAsync(TimeSpan.FromSeconds(5));
+        await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new bool?[] { null, true },
+            Beats(said).Select(b => b["stopping"]?.GetValue<bool>()).ToArray());
+        string last;
+        lock (said) last = said[^1];
+        Assert.StartsWith("homecore/plugins/plugin.devbeat/status offline", last);
+    }
+
+    [Fact]
+    public async Task AStoppingHeartbeatThatCannotBeSentDoesNotStopTheStop()
+    {
+        var (c, said) = Client();
+        await using var _ = c;
+        c.PublishSink = (t, p, r) =>
+        {
+            if (t.EndsWith("/heartbeat", StringComparison.Ordinal))
+                throw new InvalidOperationException("no room");
+            lock (said) said.Add($"{t} {p}");
+            return Task.CompletedTask;
+        };
+        await c.StopAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        string last;
+        lock (said) last = said[^1];
+        Assert.StartsWith("homecore/plugins/plugin.devbeat/status offline", last);
+
+        // One the broker never takes is not waited for past its limit.
+        var (hangs, said2) = Client();
+        await using var __ = hangs;
+        hangs.PublishSink = (t, p, r) =>
+        {
+            if (t.EndsWith("/heartbeat", StringComparison.Ordinal))
+                return Task.Delay(Timeout.Infinite);
+            lock (said2) said2.Add($"{t} {p}");
+            return Task.CompletedTask;
+        };
+        var t0 = DateTime.UtcNow;
+        await hangs.StopAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(DateTime.UtcNow - t0 < TimeSpan.FromMilliseconds(1000));
+        lock (said2) last = said2[^1];
+        Assert.StartsWith("homecore/plugins/plugin.devbeat/status offline", last);
+    }
+
+    [Fact]
+    public async Task APluginWithoutManagementSendsNoStoppingHeartbeat()
+    {
+        var (c, said) = Client(management: false);
+        await using var _ = c;
+        await c.StopAsync();
         Assert.Empty(Beats(said));
     }
 
