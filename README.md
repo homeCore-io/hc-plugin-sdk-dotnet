@@ -126,7 +126,7 @@ reference.
 
 ```bash
 # from the folder that holds your plugin's project folder
-git clone --branch v0.4.18 https://github.com/homeCore-io/hc-plugin-sdk-dotnet
+git clone --branch v0.4.19 https://github.com/homeCore-io/hc-plugin-sdk-dotnet
 cd hc-mylight
 dotnet add reference ../hc-plugin-sdk-dotnet/HomeCoreSdk.csproj
 ```
@@ -408,6 +408,20 @@ else
 **A notice is state, not a log line.** The full set rides on every heartbeat and
 homeCore replaces what it held, so a cleared notice disappears on its own —
 nothing to acknowledge, nothing to expire.
+
+The heartbeat also carries how many devices the plugin has registered. When
+that set changes, a heartbeat goes out 2 s after the last device was registered
+or removed, and no later than 5 s after the first of a burst, so homeCore's
+count does not wait for the next regular heartbeat. Registering a device the
+plugin already has sends nothing extra. A change made while there is no
+connection is said on the next one.
+
+A plugin that is asked to stop sends one last heartbeat with
+`"stopping": true` first, before it marks its devices and itself offline, and
+no heartbeat after it. homeCore then forgets that copy at once: if another
+copy of the plugin is still running, the plugin and its devices stay as they
+are and the "copies are running at once" problem ends right away. A plugin that is killed sends neither; the broker
+says `offline` for it.
 
 The trap is raising once at startup and never looking again. A plugin that
 reports `no_devices_configured` at boot is still showing it after the operator

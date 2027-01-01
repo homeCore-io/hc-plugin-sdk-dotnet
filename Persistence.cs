@@ -42,8 +42,14 @@ internal sealed class DeviceTracker
     private readonly HashSet<string> _ids = new();
     private readonly ILogger _logger;
     private string? _path;
+    // Called, outside the lock, after a device joined or left the set.
+    private readonly Action? _onChange;
 
-    internal DeviceTracker(ILogger logger) => _logger = logger;
+    internal DeviceTracker(ILogger logger, Action? onChange = null)
+    {
+        _logger = logger;
+        _onChange = onChange;
+    }
 
     /// <summary>
     /// Insert <paramref name="pluginId"/> into a snapshot filename.
@@ -112,9 +118,11 @@ internal sealed class DeviceTracker
                         + "not device ids (<instance>.<local id>, as homeCore before 0.3 wrote them); "
                         + "dropping them and writing the file again without: {Ids}",
                         path, bad.Count, string.Join(", ", bad));
+                var grew = false;
                 lock (_lock)
                     foreach (var id in ids)
-                        if (DeviceIds.Split(id) is not null) _ids.Add(id);
+                        if (DeviceIds.Split(id) is not null) grew |= _ids.Add(id);
+                if (grew) _onChange?.Invoke();
                 _logger.LogDebug("Loaded {Count} ids from device snapshot {Path}", ids.Count, path);
             }
         }
@@ -142,14 +150,18 @@ internal sealed class DeviceTracker
     {
         bool changed;
         lock (_lock) changed = _ids.Add(deviceId);
-        if (changed) Save();
+        if (!changed) return;
+        Save();
+        _onChange?.Invoke();
     }
 
     public void Remove(string deviceId)
     {
         bool changed;
         lock (_lock) changed = _ids.Remove(deviceId);
-        if (changed) Save();
+        if (!changed) return;
+        Save();
+        _onChange?.Invoke();
     }
 
     public bool Contains(string deviceId)

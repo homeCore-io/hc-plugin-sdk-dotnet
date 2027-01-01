@@ -181,6 +181,34 @@ public sealed class PluginClient : IAsyncDisposable
     // enabled — survives a restart so ReconcileDevicesAsync can tell what has
     // since disappeared.
     private readonly DeviceTracker _devices;
+
+    // After the set of registered devices changes, a heartbeat goes out this
+    // long after the last change of a burst, so homeCore's count of the
+    // plugin's devices does not wait for the next regular beat; and no later
+    // than the second number after the first change, however long the changes
+    // keep coming. The same two numbers in the Rust, Python and Node.js SDKs.
+    // Properties only so the tests can shorten them.
+    internal TimeSpan DeviceChangeQuiet { get; set; } = TimeSpan.FromSeconds(2);
+    internal TimeSpan DeviceChangeMaxWait { get; set; } = TimeSpan.FromSeconds(5);
+
+    // The heartbeat owed for a burst of device changes: its timer, and when
+    // the burst began (Environment.TickCount64), or null when none is owed.
+    private readonly object _deviceBeatLock = new();
+    private readonly Timer _deviceBeatTimer;
+    private long? _deviceBeatFirst;
+    // A burst ended with no connection: the heartbeat goes out on the next one.
+    private volatile bool _deviceBeatOwed;
+    // Held while any heartbeat is made and sent, so that once stopping has
+    // begun the only one that follows is the stopping one: never a heartbeat
+    // after the plugin said it is offline.
+    private readonly SemaphoreSlim _beatGate = new(1, 1);
+
+    /// <summary>Whether an extra heartbeat is waiting for its time, for tests.</summary>
+    internal bool DeviceBeatPending
+    {
+        get { lock (_deviceBeatLock) return _deviceBeatFirst is not null; }
+    }
+
     // Other plugins' devices whose state this plugin follows (SubscribeStateAsync),
     // asked for again on every connect: the session is clean, so a reconnected
     // broker has forgotten them.
@@ -206,7 +234,7 @@ public sealed class PluginClient : IAsyncDisposable
     private LogLevel _logForwardMinLevel = LogLevel.Information;
 
     /// <summary>This SDK's version, reported in every heartbeat.</summary>
-    public const string SdkVersion = "0.4.18";
+    public const string SdkVersion = "0.4.19";
 
     /// <summary>
     /// The wire protocol this SDK speaks, which is core's hc-types version.
@@ -422,7 +450,8 @@ public sealed class PluginClient : IAsyncDisposable
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? NullLogger.Instance;
-        _devices = new DeviceTracker(_logger);
+        _deviceBeatTimer = new Timer(_ => DeviceBeatDue(), null, Timeout.Infinite, Timeout.Infinite);
+        _devices = new DeviceTracker(_logger, OnDevicesChanged);
         _unsent = new Unsent(_options.PluginId, _logger);
 
         var factory = new MqttFactory();
@@ -597,6 +626,10 @@ public sealed class PluginClient : IAsyncDisposable
 
         if (OnConnected is not null)
             await OnConnected.Invoke();
+
+        // The set of devices changed while there was no connection: say the
+        // new count now rather than at the next regular heartbeat.
+        if (_deviceBeatOwed) await SendDeviceBeatAsync();
     }
 
     // ── State Publishing ──────────────────────────────────────────────────
@@ -1200,6 +1233,10 @@ public sealed class PluginClient : IAsyncDisposable
     private async Task StopOnceAsync()
     {
         _closing = true;
+        await CancelDeviceBeatAsync();
+        // First of all that is said: homeCore then takes the goodbyes below
+        // as this copy's, not the plugin's, when another copy still runs.
+        await PublishStoppingHeartbeatAsync();
         if (_unsent.Count is > 0 and var unsent)
             _logger.LogWarning(
                 "Plugin {PluginId} is stopping with {Count} messages it could not send while it had no connection to homeCore's broker. They are not sent; homeCore does not get them",
@@ -1283,6 +1320,8 @@ public sealed class PluginClient : IAsyncDisposable
         foreach (var registration in _signals)
             registration.Dispose();
         _heartbeatCts?.Cancel();
+        await CancelDeviceBeatAsync();
+        await _deviceBeatTimer.DisposeAsync();
         try
         {
             if (_mqtt.IsConnected)
@@ -1960,8 +1999,167 @@ public sealed class PluginClient : IAsyncDisposable
         }
     }
 
-    /// <summary>Publish one heartbeat now.</summary>
-    internal async Task PublishHeartbeatAsync()
+    /// <summary>
+    /// A device joined or left the set: owe homeCore a heartbeat soon. The
+    /// device count rides on the heartbeat, so without this homeCore works
+    /// from the old count until the next regular beat. One beat per burst:
+    /// 2 s after the last change, 5 s after the first at the latest.
+    /// </summary>
+    private void OnDevicesChanged()
+    {
+        // Not before management is on (EnableManagementAsync beats at once,
+        // with the count as it is then), and not once the plugin is stopping.
+        if (_mgmt is null || _closing) return;
+        lock (_deviceBeatLock)
+        {
+            var now = Environment.TickCount64;
+            _deviceBeatFirst ??= now;
+            var due = Math.Min(
+                now + (long)DeviceChangeQuiet.TotalMilliseconds,
+                _deviceBeatFirst.Value + (long)DeviceChangeMaxWait.TotalMilliseconds);
+            try
+            {
+                _deviceBeatTimer.Change(Math.Max(due - now, 0), Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+                // The client was disposed: there is nobody to tell.
+                _deviceBeatFirst = null;
+            }
+        }
+    }
+
+    /// <summary>The timer fired: the burst is over.</summary>
+    private void DeviceBeatDue()
+    {
+        lock (_deviceBeatLock)
+        {
+            if (_deviceBeatFirst is null) return; // cancelled meanwhile
+            _deviceBeatFirst = null;
+        }
+        _ = SendDeviceBeatAsync();
+    }
+
+    /// <summary>
+    /// Send the heartbeat that follows a change to the set of devices, or
+    /// leave it for the next connection when there is none.
+    /// </summary>
+    private async Task SendDeviceBeatAsync()
+    {
+        try
+        {
+            if (_closing || _mgmt is null) return;
+            if (PublishSink is null && !_mqtt.IsConnected)
+            {
+                _deviceBeatOwed = true;
+                _logger.LogDebug(
+                    "Plugin {PluginId}'s device set changed while it had no connection to homeCore's broker; a heartbeat with the new count is sent on the next connection",
+                    PluginId);
+                return;
+            }
+            _deviceBeatOwed = false;
+            await PublishHeartbeatAsync();
+        }
+        catch (Exception ex)
+        {
+            // Nothing awaits this task. The connection dropped, most likely.
+            _deviceBeatOwed = true;
+            _logger.LogWarning(
+                "Plugin {PluginId} could not send the heartbeat that follows a change to its devices: {Error}. homeCore keeps the old device count until the next regular heartbeat or the next connection, whichever comes first",
+                PluginId, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Drop the owed heartbeat, and wait out one being sent right now. Called
+    /// with <c>_closing</c> set, so none starts after it.
+    /// </summary>
+    private async Task CancelDeviceBeatAsync()
+    {
+        lock (_deviceBeatLock)
+        {
+            _deviceBeatFirst = null;
+            try { _deviceBeatTimer.Change(Timeout.Infinite, Timeout.Infinite); }
+            catch (ObjectDisposedException) { /* already disposed: nothing is armed */ }
+        }
+        _deviceBeatOwed = false;
+        // Briefly: a send that hangs on a dead connection must not hold up
+        // the goodbye, which has 1.8 s in all.
+        if (await _beatGate.WaitAsync(TimeSpan.FromMilliseconds(100)))
+            _beatGate.Release();
+        else
+            _logger.LogDebug(
+                "Plugin {PluginId} is stopping while a heartbeat is still being sent; not waiting for it",
+                PluginId);
+    }
+
+    /// <summary>How long the stop waits for its last heartbeat to go.</summary>
+    private static readonly TimeSpan StoppingBeatLimit = TimeSpan.FromMilliseconds(300);
+
+    /// <summary>
+    /// The last heartbeat, saying this copy is stopping, sent before it marks
+    /// its devices and itself offline. homeCore forgets the copy at once
+    /// and, with another copy of the plugin still running, leaves the plugin
+    /// and its devices as they are.
+    /// Never throws, and waits no longer than <see cref="StoppingBeatLimit"/>:
+    /// the stop goes on without it.
+    /// </summary>
+    private async Task PublishStoppingHeartbeatAsync()
+    {
+        // No heartbeats from this plugin, so none to end them.
+        if (_mgmt is null) return;
+        if (PublishSink is null && !_mqtt.IsConnected)
+        {
+            _logger.LogInformation(
+                "Plugin {PluginId} did not send its last heartbeat, the one that says it is stopping: it has no connection to homeCore's broker. It stops anyway",
+                PluginId);
+            return;
+        }
+        try
+        {
+            var beat = PublishHeartbeatAsync(stopping: true);
+            if (await Task.WhenAny(beat, Task.Delay(StoppingBeatLimit)) != beat)
+            {
+                _logger.LogWarning(
+                    "Plugin {PluginId} did not get its last heartbeat, the one that says it is stopping, out within {Limit} ms: the broker is not taking it. It stops without waiting for it; homeCore may take the offline that follows as the whole plugin stopping",
+                    PluginId, StoppingBeatLimit.TotalMilliseconds);
+                // Nothing awaits it from here on: its failure is said, once.
+                _ = beat.ContinueWith(
+                    t => _logger.LogDebug("The stopping heartbeat failed later: {Error}", t.Exception?.GetBaseException().Message),
+                    TaskContinuationOptions.OnlyOnFaulted);
+                return;
+            }
+            await beat;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                "Plugin {PluginId} could not send its last heartbeat, the one that says it is stopping: {Error}. It stops anyway; homeCore takes the offline that follows as the whole plugin stopping",
+                PluginId, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Publish one heartbeat now. Once the plugin is stopping, only the one
+    /// that says so (<paramref name="stopping"/>) goes out.
+    /// </summary>
+    internal async Task PublishHeartbeatAsync(bool stopping = false)
+    {
+        if (_mgmt is null) return;
+        await _beatGate.WaitAsync();
+        try
+        {
+            // One after the plugin's goodbye would say it is running again.
+            if (_closing && !stopping) return;
+            await MakeHeartbeatAsync(stopping);
+        }
+        finally
+        {
+            _beatGate.Release();
+        }
+    }
+
+    private async Task MakeHeartbeatAsync(bool stopping)
     {
         if (_mgmt is null) return;
         // Let a quiet spell clear connection_replaced before it is reported.
@@ -1990,6 +2188,9 @@ public sealed class PluginClient : IAsyncDisposable
         var diagnostics = Diagnostics;
         if (diagnostics.Count > 0)
             payload["diagnostics"] = diagnostics;
+        // Only in the last heartbeat of a plugin that is stopping.
+        if (stopping)
+            payload["stopping"] = true;
         var topic = $"homecore/plugins/{PluginId}/heartbeat";
         var json = payload.ToJsonString();
         if (!HeartbeatFits(topic, Encoding.UTF8.GetByteCount(json)))

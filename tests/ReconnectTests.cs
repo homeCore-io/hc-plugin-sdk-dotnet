@@ -107,6 +107,39 @@ public class ReconnectTests
     }
 
     [Fact]
+    public async Task ADeviceChangeWhileDisconnectedIsSaidOnTheNextConnection()
+    {
+        var port = FreePort();
+        var first = await Broker.StartAsync(port);
+        await using var client = Client(port);
+        client.DeviceChangeQuiet = TimeSpan.FromMilliseconds(50);
+        client.DeviceChangeMaxWait = TimeSpan.FromMilliseconds(200);
+        await client.ConnectAsync();
+        // Once, and not from OnConnected: nothing else beats on a reconnect,
+        // and the regular heartbeat is an hour away.
+        await client.EnableManagementAsync(new ManagementOptions { HeartbeatIntervalSecs = 3600 });
+
+        var disconnects = 0;
+        client.OnDisconnected += () =>
+        {
+            Interlocked.Increment(ref disconnects);
+            return Task.CompletedTask;
+        };
+        await first.DisposeAsync(); // the broker goes away
+        await Until(() => Volatile.Read(ref disconnects) == 1, "OnDisconnected");
+        var run = client.RunAsync();
+        await client.RegisterDeviceFullAsync("light.01", "Desk Lamp", deviceType: "light");
+        await Until(() => !client.DeviceBeatPending, "the burst to end with no connection");
+        await Task.Delay(100);
+
+        await using var second = await Broker.StartAsync(port);
+        await Until(() => second.Saw("homecore/plugins/plugin.test/heartbeat"), "a heartbeat with the new count");
+
+        await client.StopAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
     public async Task ADroppedConnectionReconnectsAndRunsOnConnectedAgain()
     {
         var port = FreePort();
