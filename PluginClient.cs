@@ -1234,6 +1234,9 @@ public sealed class PluginClient : IAsyncDisposable
     {
         _closing = true;
         await CancelDeviceBeatAsync();
+        // First of all that is said: homeCore then takes the goodbyes below
+        // as this copy's, not the plugin's, when another copy still runs.
+        await PublishStoppingHeartbeatAsync();
         if (_unsent.Count is > 0 and var unsent)
             _logger.LogWarning(
                 "Plugin {PluginId} is stopping with {Count} messages it could not send while it had no connection to homeCore's broker. They are not sent; homeCore does not get them",
@@ -1261,7 +1264,6 @@ public sealed class PluginClient : IAsyncDisposable
         var ids = _devices.Snapshot().OrderBy(x => x, StringComparer.Ordinal).ToList();
         foreach (var deviceId in ids)
             await Quietly(PublishAvailabilityAsync(deviceId, false), $"marking device {deviceId} offline");
-        await PublishStoppingHeartbeatAsync();
         await Quietly(PublishPluginStatusAsync("offline"), "reporting the plugin offline");
         _logger.LogInformation(
             "Plugin {PluginId} stopping as asked: its {Count} devices and the plugin itself are marked offline in homeCore before it disconnects",
@@ -2095,9 +2097,10 @@ public sealed class PluginClient : IAsyncDisposable
     private static readonly TimeSpan StoppingBeatLimit = TimeSpan.FromMilliseconds(300);
 
     /// <summary>
-    /// The last heartbeat, saying this copy is stopping, just before the
-    /// plugin's <c>offline</c>. homeCore forgets the copy at once and, with
-    /// another copy of the plugin still running, keeps the plugin active.
+    /// The last heartbeat, saying this copy is stopping, sent before it marks
+    /// its devices and itself offline. homeCore forgets the copy at once
+    /// and, with another copy of the plugin still running, leaves the plugin
+    /// and its devices as they are.
     /// Never throws, and waits no longer than <see cref="StoppingBeatLimit"/>:
     /// the stop goes on without it.
     /// </summary>

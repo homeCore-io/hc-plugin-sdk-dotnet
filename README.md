@@ -417,10 +417,10 @@ plugin already has sends nothing extra. A change made while there is no
 connection is said on the next one.
 
 A plugin that is asked to stop sends one last heartbeat with
-`"stopping": true`, just before its `offline` status, and no heartbeat after
-it. homeCore then forgets that copy at once: if another copy of the plugin is
-still running, the plugin stays active and the "copies are running at once"
-problem ends right away. A plugin that is killed sends neither; the broker
+`"stopping": true` first, before it marks its devices and itself offline, and
+no heartbeat after it. homeCore then forgets that copy at once: if another
+copy of the plugin is still running, the plugin and its devices stay as they
+are and the "copies are running at once" problem ends right away. A plugin that is killed sends neither; the broker
 says `offline` for it.
 
 The trap is raising once at startup and never looking again. A plugin that

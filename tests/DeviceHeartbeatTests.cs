@@ -157,8 +157,8 @@ public class DeviceHeartbeatTests
         lock (said) topics = said.Select(s => s[..s.IndexOf(' ')]).ToList();
         Assert.Equal(new[]
         {
-            "homecore/devices/devbeat/a/availability",
             "homecore/plugins/plugin.devbeat/heartbeat",
+            "homecore/devices/devbeat/a/availability",
             "homecore/plugins/plugin.devbeat/status",
         }, topics.TakeLast(3));
         var beats = Beats(said);
