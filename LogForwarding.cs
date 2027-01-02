@@ -108,8 +108,14 @@ public static class LogForwarding
         _ => "INFO",
     };
 
-    /// <summary>Parse a level name as the SDK writes it. Unknown names are Information.</summary>
-    public static LogLevel ParseLevel(string name) => name.ToUpperInvariant() switch
+    /// <summary>
+    /// Parse a level name as the SDK writes it, or <c>off</c>, which forwards
+    /// nothing. Unknown names are Information.
+    /// </summary>
+    public static LogLevel ParseLevel(string name) => Named(name) ?? LogLevel.Information;
+
+    /// <summary>The level of that name, or null when there is none.</summary>
+    internal static LogLevel? Named(string name) => name.ToUpperInvariant() switch
     {
         "TRACE" => LogLevel.Trace,
         "DEBUG" => LogLevel.Debug,
@@ -117,7 +123,8 @@ public static class LogForwarding
         "WARN" or "WARNING" => LogLevel.Warning,
         "ERROR" => LogLevel.Error,
         "CRITICAL" or "FATAL" => LogLevel.Critical,
-        _ => LogLevel.Information,
+        "OFF" or "NONE" => LogLevel.None,
+        _ => null,
     };
 }
 

@@ -67,6 +67,21 @@ public class CommandTests
             }
         }
 
+        public List<string> Answers
+        {
+            get
+            {
+                lock (_published)
+                    return _published.Where(p => p.Topic.EndsWith("/manage/response", StringComparison.Ordinal))
+                        .Select(p => p.Payload).ToList();
+            }
+        }
+
+        /// <summary>Management on, with no broker to turn it on with.</summary>
+        public void Manage() => typeof(PluginClient)
+            .GetField("_mgmt", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(Client, new ManagementOptions());
+
         /// <summary>Deliver a message the way the broker does.</summary>
         public async Task Deliver(string topic, string payload, bool retain = false)
         {
@@ -163,6 +178,94 @@ public class CommandTests
         await rig.Deliver("homecore/devices/other/a/state", "{");
         Assert.Contains("homecore/devices/other/a/state", Assert.Single(rig.Log.Warnings));
         Assert.Equal(0, seen);
+    }
+
+    /// <summary>
+    /// An action that takes a minute kept every later command waiting, and the
+    /// cancel for it.
+    /// </summary>
+    [Fact]
+    public async Task ACommandIsTakenWhileAnActionIsAtWork()
+    {
+        var rig = new Rig();
+        await rig.Client.SubscribeCommandsAsync("light.a");
+        rig.Manage();
+        var done = new TaskCompletionSource();
+        rig.Client.OnAction = async (_, _, _) =>
+        {
+            await done.Task;
+            return new System.Text.Json.Nodes.JsonObject();
+        };
+        const string manage = "homecore/plugins/plugin.test/manage/cmd";
+        await rig.Deliver(manage, """{"action":"install","request_id":"r1"}""");
+        await rig.Deliver(Topic, Command);
+        Assert.Single(rig.Taken);
+        Assert.Empty(rig.Answers);
+        done.SetResult();
+        for (var i = 0; i < 500 && rig.Answers.Count == 0; i++) await Task.Delay(10);
+        Assert.Contains("r1", Assert.Single(rig.Answers));
+    }
+
+    [Theory]
+    [InlineData("off", "ok", LogLevel.None)]
+    [InlineData("warn", "ok", LogLevel.Warning)]
+    [InlineData("loud", "error", LogLevel.Debug)]
+    public async Task ALogLevelIsTakenOrRefused(string level, string status, LogLevel then)
+    {
+        var rig = new Rig();
+        rig.Manage();
+        rig.Client.EnableLogForwarding(LogLevel.Debug);
+        await rig.Deliver(
+            "homecore/plugins/plugin.test/manage/cmd",
+            $$"""{"action":"set_log_level","request_id":"r1","level":"{{level}}"}""");
+        Assert.Contains($"\"status\":\"{status}\"", Assert.Single(rig.Answers));
+        Assert.Equal(then, rig.Client.LogForwardMinLevel);
+    }
+
+    [Fact]
+    public async Task AHandlerThatHoldsUpTheLoopIsSaidOnceWithoutValues()
+    {
+        var rig = new Rig();
+        rig.Client.SlowHandler = TimeSpan.FromMilliseconds(200);
+        await rig.Client.SubscribeCommandsAsync("light.a");
+        rig.Client.OnCommand += (_, c) => Task.Delay(c.TryGetProperty("wait", out var w) ? w.GetInt32() : 0);
+        rig.Client.OnState = (_, _) => Task.Delay(300);
+        await rig.Deliver(Topic, """{"code":"4711"}""");
+        Assert.Empty(rig.Log.Warnings);
+        for (var i = 0; i < 2; i++) await rig.Deliver(Topic, """{"code":"4711","wait":300,"_hc":{}}""");
+        await rig.Deliver("homecore/devices/other/a/state", "{}");
+        Assert.Equal(2, rig.Log.Warnings.Count);
+        Assert.Contains("a command to device light.a (code, wait)", rig.Log.Warnings[0]);
+        Assert.DoesNotContain("4711", rig.Log.Warnings[0]);
+        Assert.Contains("homecore/devices/other/a/state", rig.Log.Warnings[1]);
+    }
+
+    /// <summary>
+    /// A progress from another task, past its look at whether the stream had
+    /// ended, was sent after the topic was cleared and stayed there for good.
+    /// </summary>
+    [Fact]
+    public async Task NothingIsReportedOnAStreamAfterItsEnd()
+    {
+        for (var round = 0; round < 200; round++)
+        {
+            var sent = new List<string>();
+            var client = new PluginClient(new PluginOptions { PluginId = "plugin.test" });
+            client.PublishSink = (_, p, _) => { lock (sent) sent.Add(p); return Task.CompletedTask; };
+            var ctx = new StreamContext(client, "r1", "scan");
+            using var go = new Barrier(4);
+            var reporting = Enumerable.Range(0, 3).Select(_ => Task.Run(async () =>
+            {
+                go.SignalAndWait();
+                try { for (var i = 0; i < 50; i++) await ctx.ProgressAsync(i); }
+                catch (StreamTerminatedException) { }
+            })).ToList();
+            await Task.Run(() => go.SignalAndWait());
+            await ctx.CompleteAsync();
+            await ctx.FinalizeAsync(null);
+            await Task.WhenAll(reporting);
+            lock (sent) Assert.Equal("", sent[^1]);
+        }
     }
 
     [Theory]

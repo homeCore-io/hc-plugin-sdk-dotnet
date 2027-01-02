@@ -14,6 +14,7 @@
 // SIGTERM (how homeCore and a plugin runtime stop a plugin) and Ctrl-C run
 // StopAsync, which marks every device offline, and then exit the process.
 
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -1615,10 +1616,10 @@ public sealed class PluginClient : IAsyncDisposable
                     if (StateOf(deviceId, e.ApplicationMessage, "OnState") is not { } state) return;
                     try
                     {
-                        if (OnStateWithRetain is { } withRetain)
-                            await withRetain(deviceId, state, e.ApplicationMessage.Retain);
-                        else if (OnState is { } plain)
-                            await plain(deviceId, state);
+                        await TimedAsync("states", () => $"a message on {topic}", () =>
+                            OnStateWithRetain is { } withRetain
+                                ? withRetain(deviceId, state, e.ApplicationMessage.Retain)
+                                : OnState?.Invoke(deviceId, state) ?? Task.CompletedTask);
                     }
                     catch (Exception ex)
                     {
@@ -1632,8 +1633,9 @@ public sealed class PluginClient : IAsyncDisposable
                     if (StateOf(deviceId, e.ApplicationMessage, "OnStatePartial") is not { } patch) return;
                     try
                     {
-                        if (patch.ValueKind == JsonValueKind.Object)
-                            await OnStatePartial(deviceId, patch);
+                        if (patch.ValueKind == JsonValueKind.Object && OnStatePartial is { } partial)
+                            await TimedAsync(
+                                "states", () => $"a message on {topic}", () => partial(deviceId, patch));
                     }
                     catch (Exception ex)
                     {
@@ -1668,30 +1670,62 @@ public sealed class PluginClient : IAsyncDisposable
             && parts[3] == "manage"
             && parts[4] == "cmd")
         {
+            JsonElement cmd;
             try
             {
-                var bytes = e.ApplicationMessage.PayloadSegment;
-                var cmd = JsonDocument.Parse(bytes).RootElement;
+                cmd = JsonDocument.Parse(e.ApplicationMessage.PayloadSegment).RootElement;
                 if (cmd.ValueKind != JsonValueKind.Object) throw new JsonException("it is not an object");
-                var response = await HandleManagementCommandAsync(cmd);
-                var responseTopic = $"homecore/plugins/{PluginId}/manage/response";
-                await PublishRawAsync(
-                    responseTopic,
-                    ManagementResponseThatFits(responseTopic, response),
-                    retain: false);
             }
             catch (JsonException ex)
             {
                 _logger.LogWarning(
                     "Plugin {PluginId} did not answer a management command on {Topic}: the payload is not a JSON object ({Error}). Whoever sent it gets no answer, so its request times out",
                     PluginId, topic, ex.Message);
+                return;
             }
-            catch (Exception ex)
+            var action = cmd.TryGetProperty("action", out var a) && a.ValueKind == JsonValueKind.String
+                ? a.GetString()! : "";
+            if (AnsweredAtOnce.Contains(action))
             {
-                _logger.LogWarning(ex,
-                    "Plugin {PluginId} could not handle a management command on {Topic} or send its answer: {Error}. homeCore's request gets no answer and times out",
-                    PluginId, topic, ex.Message);
+                await AnswerAsync(cmd, topic);
+                return;
             }
+            // The plugin's own work, on a task of its own: an action that
+            // takes a minute (a firmware install) kept every later command
+            // waiting, and the `cancel` for it. The message's bytes are not
+            // ours once this returns.
+            var own = cmd.Clone();
+            _ = Task.Run(() => AnswerAsync(own, topic));
+        }
+    }
+
+    /// <summary>
+    /// The management commands the SDK answers itself, in the order they
+    /// arrive: a later grant of REST API access must not be handled before an
+    /// earlier one.
+    /// </summary>
+    private static readonly HashSet<string> AnsweredAtOnce = new(StringComparer.Ordinal)
+    {
+        "ping", "ui_file", "get_config", "api_access", "set_log_level", "cancel", "respond",
+    };
+
+    /// <summary>Handle a management command and send its answer. Never throws.</summary>
+    private async Task AnswerAsync(JsonElement cmd, string topic)
+    {
+        try
+        {
+            var response = await HandleManagementCommandAsync(cmd);
+            var responseTopic = $"homecore/plugins/{PluginId}/manage/response";
+            await PublishRawAsync(
+                responseTopic,
+                ManagementResponseThatFits(responseTopic, response),
+                retain: false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Plugin {PluginId} could not handle a management command on {Topic} or send its answer: {Error}. homeCore's request gets no answer and times out",
+                PluginId, topic, ex.Message);
         }
     }
 
@@ -1738,6 +1772,50 @@ public sealed class PluginClient : IAsyncDisposable
             return;
         }
         await DispatchCommandAsync(deviceId, command);
+    }
+
+    /// <summary>A handler that holds up the message loop for longer than this is said.</summary>
+    internal TimeSpan SlowHandler { get; set; } = TimeSpan.FromSeconds(1);
+
+    // The kinds of handler whose holding up the message loop has been said.
+    private readonly HashSet<string> _slowSaid = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Call one of the plugin's own handlers, which the message loop waits
+    /// for. One that takes too long is said, once for each
+    /// <paramref name="kind"/>; <paramref name="what"/> names the message, and
+    /// is asked only then.
+    /// </summary>
+    private async Task TimedAsync(string kind, Func<string> what, Func<Task> handler)
+    {
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            await handler();
+        }
+        finally
+        {
+            var took = Stopwatch.GetElapsedTime(started);
+            bool say;
+            lock (_slowSaid) say = took > SlowHandler && _slowSaid.Add(kind);
+            if (say)
+                _logger.LogWarning(
+                    "Plugin {PluginId}'s handler for {Kind} took {Seconds:0.0} s over {What}. The plugin hears one message at a time, so every later command waited meanwhile. The plugin should hand such work to a task of its own. Said once for each handler until the plugin restarts",
+                    PluginId, kind, took.TotalSeconds, what());
+        }
+    }
+
+    /// <summary>
+    /// A command as the log names it: its device, and its action or the
+    /// attributes it sets. Not their values, which can be a lock's code.
+    /// </summary>
+    private static string CommandName(string deviceId, JsonElement command)
+    {
+        var fields = CommandFields(command);
+        var asks = fields.TryGetValue("action", out var action) && action.ValueKind == JsonValueKind.String
+            ? $"action {action.GetString()}"
+            : string.Join(", ", fields.Keys);
+        return $"a command to device {deviceId} ({asks})";
     }
 
     /// <summary>
@@ -1795,8 +1873,11 @@ public sealed class PluginClient : IAsyncDisposable
         {
             // One at a time: invoked together, only the last one's task is
             // returned, and what the others throw later goes unheard.
-            foreach (var handler in handlers.GetInvocationList().Cast<CommandHandler>())
-                await handler(deviceId, payload);
+            await TimedAsync("commands", () => CommandName(deviceId, payload), async () =>
+            {
+                foreach (var handler in handlers.GetInvocationList().Cast<CommandHandler>())
+                    await handler(deviceId, payload);
+            });
         }
         catch (Exception ex)
         {
@@ -1924,7 +2005,9 @@ public sealed class PluginClient : IAsyncDisposable
                 // Applies to forwarding immediately. It cannot reach into the
                 // host's own ILoggerFactory, so a plugin that also logs to
                 // stdout keeps whatever level it was configured with there.
-                _logForwardMinLevel = LogForwarding.ParseLevel(level);
+                if (LogForwarding.Named(level) is not { } named)
+                    return ErrorResponse(requestId, $"unknown level: {level}");
+                _logForwardMinLevel = named;
                 _logger.LogInformation(
                     "Plugin {PluginId} now forwards log lines to homeCore from level {Level}, as homeCore asked; its own log outputs keep their level",
                     PluginId, level);
@@ -2141,11 +2224,14 @@ public sealed class PluginClient : IAsyncDisposable
         if (string.IsNullOrEmpty(requestId))
             return ErrorResponse("", "streaming action requires request_id");
 
-        if (declared.Concurrency == Concurrency.Single)
+        var ctx = new StreamContext(this, requestId, declared.Id, caller);
+        // One look and one entry: two requests at once must not both find it
+        // free.
+        lock (_streamsLock)
         {
-            string? busy = null;
-            lock (_streamsLock)
-                busy = _activeStreams.FirstOrDefault(kv => kv.Value.ActionId == declared.Id).Key;
+            var busy = declared.Concurrency == Concurrency.Single
+                ? _activeStreams.FirstOrDefault(kv => kv.Value.ActionId == declared.Id).Key
+                : null;
             if (busy is not null)
                 return new JsonObject
                 {
@@ -2153,10 +2239,8 @@ public sealed class PluginClient : IAsyncDisposable
                     ["status"] = "busy",
                     ["active_request_id"] = busy,
                 };
+            _activeStreams[requestId] = ctx;
         }
-
-        var ctx = new StreamContext(this, requestId, declared.Id, caller);
-        lock (_streamsLock) _activeStreams[requestId] = ctx;
 
         // Runs on its own task, so a slow action never stalls the message loop.
         // Whatever happens, exactly one terminal stage must land and the

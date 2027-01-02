@@ -53,14 +53,16 @@ public class HandlerFailureTests
         var finished = await Task.WhenAny(handle, Task.Delay(TimeSpan.FromSeconds(5)));
         Assert.True(finished == handle, "the handler hung");
         await handle;
-        lock (published)
+        List<(string Topic, string Payload)> Replies()
         {
-            var replies = published.Skip(before)
-                .Where(p => p.Topic == "homecore/plugins/plugin.test/manage/response")
-                .ToList();
-            Assert.True(replies.Count == 1, $"expected one reply, got {replies.Count}");
-            return JsonNode.Parse(replies[0].Payload)!.AsObject();
+            lock (published)
+                return published.Skip(before)
+                    .Where(p => p.Topic == "homecore/plugins/plugin.test/manage/response")
+                    .ToList();
         }
+        // An action is answered from a task of its own.
+        await Until(() => Replies().Count > 0, "a reply");
+        return JsonNode.Parse(Assert.Single(Replies()).Payload)!.AsObject();
     }
 
     private static void AssertFailed(
