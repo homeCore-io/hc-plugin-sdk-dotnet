@@ -2901,6 +2901,13 @@ public sealed class PluginClient : IAsyncDisposable
                 FlushUnsent();
                 return;
             }
+            // The broker has stopped taking anything. Whoever is waiting for
+            // it sends this after what it waits for.
+            if (Volatile.Read(ref _stalled) > 0)
+            {
+                _unsent.Add(held);
+                return;
+            }
             // Something older is still waiting: behind it, not ahead.
             if (_unsent.AddIfHolding(held))
             {
@@ -2908,9 +2915,16 @@ public sealed class PluginClient : IAsyncDisposable
                 return;
             }
         }
+        var sending = SendAsync(held);
+        if (hold && HoldsUnsent && await Task.WhenAny(sending, Task.Delay(Stalled)) != sending)
+        {
+            Interlocked.Increment(ref _stalled);
+            _ = SeeItSentAsync(sending, held);
+            return;
+        }
         try
         {
-            await SendAsync(held);
+            await sending;
         }
         catch (Exception) when (hold && HoldsUnsent && !_mqtt.IsConnected)
         {
@@ -2920,6 +2934,38 @@ public sealed class PluginClient : IAsyncDisposable
             _unsent.Add(held);
             FlushUnsent();
         }
+    }
+
+    /// <summary>
+    /// How long a publish waits for the broker to acknowledge it before the
+    /// plugin goes on without: a connection can be dead for a minute before
+    /// anyone can tell, and a plugin that publishes in the loop that also
+    /// runs its heater must not wait for that.
+    /// </summary>
+    private static readonly TimeSpan Stalled = TimeSpan.FromSeconds(1);
+
+    /// <summary>Publishes the broker has not acknowledged for that long.</summary>
+    private int _stalled;
+
+    private async Task SeeItSentAsync(Task sending, Unsent.Held held)
+    {
+        _logger.LogDebug(
+            "The broker has not acknowledged plugin {PluginId}'s message on {Topic} for {Seconds} s. The plugin goes on; what it publishes meanwhile is held, and sent after it",
+            PluginId, held.Topic, Stalled.TotalSeconds);
+        try
+        {
+            await sending;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                "Plugin {PluginId}'s message on {Topic} was not acknowledged ({Error}); it is sent again",
+                PluginId, held.Topic, ex.Message);
+            held.Sent = 1;
+            if (HoldsUnsent) _unsent.Add(held);
+        }
+        Interlocked.Decrement(ref _stalled);
+        FlushUnsent();
     }
 
     private Task ClearRetainedAsync(string topic) =>

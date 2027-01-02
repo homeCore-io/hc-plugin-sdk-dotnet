@@ -9,13 +9,20 @@
 // every network hiccup cost some.
 //
 // Unsent holds those publishes and sends them once the broker has accepted
-// the next connection. The rules are the Rust SDK's (core/sdk/rust/src/unsent.rs):
+// the next connection. The rules are the Rust SDK's (core/sdk/rust/src/unsent.rs
+// and outbox.rs):
 //
 // - Order is kept. Every publish gets a number as it is made, held ones are
 //   sent lowest first, and while any are held a new publish joins the line
 //   behind them instead of going out ahead.
 // - A retained topic keeps its latest message only: the older ones would be
 //   replaced the moment they arrived.
+// - Partial states of a device add up to one with the newest value of each
+//   attribute, and a whole state takes the place of the partials before it. So
+//   does the plugin's learned state, and a device is registered once.
+// - What is for the moment (a command's result, an event, an answer) is not
+//   sent once it is 30 s old: a button press from ten minutes ago would run
+//   its rule now.
 // - Nothing is retried for ever. A publish that was on the wire MaxSends
 //   times when sending it failed is dropped as the likely cause, and no more
 //   than MaxHeld are held. Each of these is logged.
@@ -50,13 +57,26 @@ internal sealed class Unsent
             Topic = topic;
             Payload = payload;
             Retain = retain;
+            Kind = HeldRules.Of(topic, retain);
         }
 
         /// <summary>The order it was made in.</summary>
         public long Seq { get; }
         public string Topic { get; }
-        public byte[] Payload { get; }
+        public byte[] Payload { get; private set; }
         public bool Retain { get; }
+        public HeldRules.Kind Kind { get; }
+
+        /// <summary>When it was made (<see cref="Environment.TickCount64"/>).</summary>
+        public long Made { get; init; } = Environment.TickCount64;
+
+        /// <summary>
+        /// On its way to the broker now: what it says is not changed, nor
+        /// added to another.
+        /// </summary>
+        public bool Sending { get; set; }
+
+        public void Say(byte[] payload) => Payload = payload;
 
         /// <summary>How often sending it failed while it was on the wire.</summary>
         public int Sent { get; set; }
@@ -118,8 +138,16 @@ internal sealed class Unsent
         int count;
         lock (_lock)
         {
-            if (held.Retain)
+            if (held.Kind != HeldRules.Kind.Kept)
             {
+                replaced = !SettleIn(held);
+            }
+            else
+            {
+                if (held.Topic.StartsWith("homecore/devices/", StringComparison.Ordinal)
+                    && held.Topic.EndsWith("/state", StringComparison.Ordinal))
+                    // The whole state: what the partials before it said is in it.
+                    _waiting.RemoveAll(h => h.Seq < held.Seq && !h.Sending && h.Topic == held.Topic + "/partial");
                 // The latest message of a retained topic; the earlier ones go.
                 if (_waiting.Any(h => h.Retain && h.Topic == held.Topic && h.Seq > held.Seq))
                     replaced = true;
@@ -152,6 +180,48 @@ internal sealed class Unsent
             _logger.LogDebug(
                 "Plugin {PluginId} holds its message on {Topic} for its next connection ({Count} held)",
                 _pluginId, held.Topic, count);
+    }
+
+    /// <summary>
+    /// Add a partial state to the one it follows, or that follows it, and keep
+    /// one registration of each device. False when it is in another now, and
+    /// need not be held itself. With the lock held.
+    /// </summary>
+    private bool SettleIn(Held held)
+    {
+        if (held.Kind == HeldRules.Kind.Adds)
+        {
+            if (held.Topic.EndsWith(HeldRules.Partial, StringComparison.Ordinal))
+            {
+                var state = held.Topic[..^"/partial".Length];
+                // It comes late: a whole state made after it says it all.
+                if (_waiting.Any(h => h.Retain && h.Topic == state && h.Seq > held.Seq)) return false;
+            }
+            var other = _waiting.FindLast(h => h.Topic == held.Topic && !h.Sending);
+            if (other is null) return true;
+            var (before, after) = other.Seq < held.Seq ? (other, held) : (held, other);
+            var whole = HeldRules.AddUp(before.Payload, after.Payload);
+            if (whole is null || !PluginClient.Fits(held.Topic, whole.Length)) return true;
+            after.Say(whole);
+            after.Sent = Math.Max(before.Sent, after.Sent);
+            if (after == other) return false;
+            _waiting.Remove(other);
+            return true;
+        }
+        if (held.Kind is not (HeldRules.Kind.Register or HeldRules.Kind.Unregister)
+            || HeldRules.DeviceOf(held.Payload) is not { } device) return true;
+        var registered = _waiting.FindLast(h =>
+            h.Kind == HeldRules.Kind.Register && !h.Sending && h.Seq < held.Seq
+            && HeldRules.DeviceOf(h.Payload) == device);
+        if (registered is null) return true;
+        if (held.Kind == HeldRules.Kind.Unregister)
+        {
+            _waiting.Remove(registered);
+            return true;
+        }
+        // In the place of the first: before what the device says.
+        registered.Say(held.Payload);
+        return false;
     }
 
     /// <summary>
@@ -200,6 +270,7 @@ internal sealed class Unsent
             _pluginId, count);
 
         var sent = 0;
+        var late = 0;
         while (true)
         {
             Held next;
@@ -226,6 +297,14 @@ internal sealed class Unsent
                     goto lost;
                 }
                 next = _waiting[0];
+                if (next.Kind == HeldRules.Kind.Moment
+                    && Environment.TickCount64 - next.Made > HeldRules.Moment.TotalMilliseconds)
+                {
+                    _waiting.RemoveAt(0);
+                    late++;
+                    continue;
+                }
+                next.Sending = true;
             }
             try
             {
@@ -236,6 +315,7 @@ internal sealed class Unsent
                 bool drop;
                 lock (_lock)
                 {
+                    next.Sending = false;
                     next.Sent++;
                     drop = next.Sent >= MaxSends;
                     if (drop) _waiting.Remove(next);
@@ -253,6 +333,10 @@ internal sealed class Unsent
             lock (_lock) _waiting.Remove(next);
             sent++;
         }
+        if (late > 0)
+            _logger.LogDebug(
+                "Plugin {PluginId} did not send {Late} command results, events or answers it was holding: they were for the moment, and were over {Seconds} s old",
+                _pluginId, late, HeldRules.Moment.TotalSeconds);
         _logger.LogInformation(
             "Plugin {PluginId} has sent the {Sent} messages it was holding; newer ones go out as they are made again",
             _pluginId, sent);

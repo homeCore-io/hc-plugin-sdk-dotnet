@@ -249,7 +249,11 @@ and Node.js SDKs do:
 What the connection failed with is not lost. A publish made while there is no
 connection, or sent and not yet acknowledged when it failed, goes out on the
 next one, oldest first and before anything newer. A retained topic (state,
-availability, alerts) keeps only its latest message, at most 1024 are held
+availability, alerts) keeps only its latest message, and a device's partial
+states go as one, with the newest value of each attribute. What is for the
+moment (a command's result, an event) is not sent once it is 30 seconds old. A
+publish waits for the broker's answer for a second at most; after that the
+plugin goes on, and the SDK sees to it. At most 1024 are held
 (the oldest go first, and the log says so), and a message that fails 3 times
 on the wire is dropped and logged. Heartbeats and forwarded log lines are not
 held. Messages still held when the plugin stops are not sent.
