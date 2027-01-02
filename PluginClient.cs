@@ -1459,27 +1459,14 @@ public sealed class PluginClient : IAsyncDisposable
                     // broker that hands us a topic we did not ask for must not
                     // turn into this plugin acting on another plugin's device.
                     if (!_devices.Contains(deviceId)) return;
-
-                    JsonElement payload;
-                    try
-                    {
-                        var bytes = e.ApplicationMessage.PayloadSegment;
-                        payload = JsonDocument.Parse(bytes).RootElement;
-                    }
-                    catch
-                    {
-                        var raw = Encoding.UTF8.GetString(e.ApplicationMessage.PayloadSegment);
-                        payload = JsonDocument.Parse($"{{\"raw\":\"{Escape(raw)}\"}}").RootElement;
-                    }
-
-                    await DispatchCommandAsync(deviceId, payload);
+                    await TakeCommandAsync(deviceId, e.ApplicationMessage);
                     return;
 
                 // A device owned by someone else, for cross-device consumers.
                 case "state" when OnStateWithRetain is not null || OnState is not null:
+                    if (StateOf(deviceId, e.ApplicationMessage, "OnState") is not { } state) return;
                     try
                     {
-                        var state = JsonDocument.Parse(e.ApplicationMessage.PayloadSegment).RootElement;
                         if (OnStateWithRetain is { } withRetain)
                             await withRetain(deviceId, state, e.ApplicationMessage.Retain);
                         else if (OnState is { } plain)
@@ -1494,9 +1481,9 @@ public sealed class PluginClient : IAsyncDisposable
                     return;
 
                 case "state/partial" when OnStatePartial is not null:
+                    if (StateOf(deviceId, e.ApplicationMessage, "OnStatePartial") is not { } patch) return;
                     try
                     {
-                        var patch = JsonDocument.Parse(e.ApplicationMessage.PayloadSegment).RootElement;
                         if (patch.ValueKind == JsonValueKind.Object)
                             await OnStatePartial(deviceId, patch);
                     }
@@ -1537,12 +1524,19 @@ public sealed class PluginClient : IAsyncDisposable
             {
                 var bytes = e.ApplicationMessage.PayloadSegment;
                 var cmd = JsonDocument.Parse(bytes).RootElement;
+                if (cmd.ValueKind != JsonValueKind.Object) throw new JsonException("it is not an object");
                 var response = await HandleManagementCommandAsync(cmd);
                 var responseTopic = $"homecore/plugins/{PluginId}/manage/response";
                 await PublishRawAsync(
                     responseTopic,
                     ManagementResponseThatFits(responseTopic, response),
                     retain: false);
+            }
+            catch (JsonException ex)
+            {
+                _logger.LogWarning(
+                    "Plugin {PluginId} did not answer a management command on {Topic}: the payload is not a JSON object ({Error}). Whoever sent it gets no answer, so its request times out",
+                    PluginId, topic, ex.Message);
             }
             catch (Exception ex)
             {
@@ -1554,19 +1548,116 @@ public sealed class PluginClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// A command for one of this plugin's devices: hand it to
+    /// <see cref="OnCommand"/>, or say why not. The same rules and words as
+    /// the Rust SDK's.
+    /// </summary>
+    private async Task TakeCommandAsync(string deviceId, MqttApplicationMessage message)
+    {
+        // A command is for now: homeCore never keeps one. But a rule's MQTT
+        // step, or any other client, can publish one retained, and it was then
+        // run again at every reconnect and every start of the plugin. The
+        // broker marks only that replay as retained, never a command as it is
+        // sent, so nothing live is dropped.
+        if (message.Retain)
+        {
+            _logger.LogWarning(
+                "Not running the command on {Topic}: it is a retained message, kept by the broker and sent again because this plugin subscribed, not a command sent now. Whoever published it retained should clear the topic (an empty retained message) and send commands unretained",
+                message.Topic);
+            return;
+        }
+        JsonElement command;
+        try
+        {
+            command = JsonDocument.Parse(message.PayloadSegment).RootElement;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(
+                "Ignoring a command on {Topic}: the payload is not JSON ({Error}). The device was not told anything; whoever sent it must send a JSON object",
+                message.Topic, ex.Message);
+            return;
+        }
+        if (_closing)
+        {
+            // What OnStop left safe stays so, and whoever sent the command
+            // hears that it was not taken.
+            _logger.LogWarning(
+                "Plugin {PluginId} did not take a command for device {DeviceId}: it is stopping. homeCore is told the command failed; send it again once the plugin is running",
+                PluginId, deviceId);
+            await RefuseCommandAsync(
+                deviceId, command, "stopping", "The plugin is stopping and did not take this command");
+            return;
+        }
+        await DispatchCommandAsync(deviceId, command);
+    }
+
+    /// <summary>
+    /// Answer a command the plugin did not carry out. A failure to answer is
+    /// logged: the message loop must go on.
+    /// </summary>
+    private async Task RefuseCommandAsync(
+        string deviceId, JsonElement command, string code, string message)
+    {
+        try
+        {
+            await PublishCommandResultAsync(deviceId, false, code, message, CommandId(command));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                "Plugin {PluginId} could not tell homeCore that a command to device {DeviceId} failed ({Code}): {Error}. homeCore finds out when its wait for an answer runs out",
+                PluginId, deviceId, code, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// The state in a message on another device's state topic; null when there
+    /// is none to hand on.
+    /// </summary>
+    private JsonElement? StateOf(string deviceId, MqttApplicationMessage message, string hook)
+    {
+        if (message.PayloadSegment.Count == 0)
+        {
+            _logger.LogDebug("State cleared on {Topic}: the device is gone", message.Topic);
+            return null;
+        }
+        try
+        {
+            return JsonDocument.Parse(message.PayloadSegment).RootElement;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(
+                "Plugin {PluginId} ignored a state message for device {DeviceId} on {Topic}: the payload is not JSON ({Error}). The plugin's {Hook} is not told of it",
+                PluginId, deviceId, message.Topic, ex.Message, hook);
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Hand a command to <see cref="OnCommand"/>. A handler that throws is
-    /// logged and the command counted as dropped.
+    /// logged, and the command counted as dropped and answered as failed, so
+    /// the rule or person that sent it hears now.
     /// </summary>
     internal async Task DispatchCommandAsync(string deviceId, JsonElement payload)
     {
-        if (OnCommand is null) return;
-        try { await OnCommand.Invoke(deviceId, payload); }
+        if (OnCommand is not { } handlers) return;
+        try
+        {
+            // One at a time: invoked together, only the last one's task is
+            // returned, and what the others throw later goes unheard.
+            foreach (var handler in handlers.GetInvocationList().Cast<CommandHandler>())
+                await handler(deviceId, payload);
+        }
         catch (Exception ex)
         {
             var total = DroppedCommand();
             _logger.LogWarning(ex,
-                "Plugin {PluginId}'s OnCommand handler failed on a command for device {DeviceId}: {Error}. The command was dropped ({Total} dropped so far); the plugin carries on with the next one",
+                "Plugin {PluginId}'s OnCommand handler failed on a command for device {DeviceId}: {Error}. The command was dropped ({Total} dropped so far) and homeCore is told it failed; the plugin carries on with the next one",
                 PluginId, deviceId, ex.Message, total);
+            await RefuseCommandAsync(
+                deviceId, payload, "internal", "The plugin failed while handling this command");
         }
     }
 
@@ -2615,7 +2706,10 @@ public sealed class PluginClient : IAsyncDisposable
     /// <summary>Extract _hc.command metadata from an inbound command payload.</summary>
     public static JsonObject? ExtractCommandChange(JsonElement commandPayload)
     {
-        if (commandPayload.TryGetProperty("_hc", out var hc)
+        // TryGetProperty throws for anything that is not an object.
+        if (commandPayload.ValueKind == JsonValueKind.Object
+            && commandPayload.TryGetProperty("_hc", out var hc)
+            && hc.ValueKind == JsonValueKind.Object
             && hc.TryGetProperty("command", out var cmd)
             && cmd.ValueKind == JsonValueKind.Object)
         {
@@ -2645,9 +2739,6 @@ public sealed class PluginClient : IAsyncDisposable
             ["status"] = "error",
             ["error"] = error,
         };
-
-    private static string Escape(string s) =>
-        s.Replace("\\", "\\\\").Replace("\"", "\\\"");
 }
 
 /// <summary>
