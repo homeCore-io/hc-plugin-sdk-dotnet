@@ -1368,17 +1368,57 @@ public sealed class PluginClient : IAsyncDisposable
             }
         }
         _heartbeatCts?.Cancel();
-        var ids = _devices.Snapshot().OrderBy(x => x, StringComparer.Ordinal).ToList();
-        foreach (var deviceId in ids)
-            await Quietly(PublishAvailabilityAsync(deviceId, false), $"marking device {deviceId} offline");
-        await Quietly(PublishPluginStatusAsync("offline"), "reporting the plugin offline");
-        _logger.LogInformation(
-            "Plugin {PluginId} stopping as asked: its {Count} devices and the plugin itself are marked offline in homeCore before it disconnects",
-            PluginId, ids.Count);
+        if (PublishSink is null && !_mqtt.IsConnected)
+            _logger.LogInformation(
+                "Plugin {PluginId} stopping as asked. It has no connection to homeCore's broker, which has said the plugin is offline already",
+                PluginId);
+        else
+            await SayGoodbyeAsync();
         if (_mqtt.IsConnected)
-            await Quietly(_mqtt.DisconnectAsync(), "disconnecting from the broker");
+            await WithinAsync(
+                Quietly(_mqtt.DisconnectAsync(), "disconnecting from the broker"),
+                DisconnectLimit, "disconnect");
         ReleaseId();
         _stopped.TrySetResult();
+    }
+
+    /// <summary>
+    /// Every device offline, then the plugin. All sent at once and waited for
+    /// together: one after the other's acknowledgement, over a network, the
+    /// devices of a large plugin were not all marked when its time to stop was
+    /// up.
+    /// </summary>
+    private async Task SayGoodbyeAsync()
+    {
+        var ids = _devices.Snapshot().OrderBy(x => x, StringComparer.Ordinal).ToList();
+        var said = ids
+            .Select(id => Quietly(PublishAvailabilityAsync(id, false), $"marking device {id} offline"))
+            .ToList();
+        said.Add(Quietly(PublishPluginStatusAsync("offline"), "reporting the plugin offline"));
+        if (await WithinAsync(Task.WhenAll(said), GoodbyeLimit, "have its goodbye acknowledged"))
+            _logger.LogInformation(
+                "Plugin {PluginId} stopping as asked: its {Count} devices and the plugin itself are marked offline in homeCore before it disconnects",
+                PluginId, ids.Count);
+    }
+
+    /// <summary>How long the stop waits for the broker to acknowledge the goodbye, as in the Node.js SDK.</summary>
+    private static readonly TimeSpan GoodbyeLimit = TimeSpan.FromMilliseconds(700);
+
+    /// <summary>How long the stop waits for the DISCONNECT to go.</summary>
+    private static readonly TimeSpan DisconnectLimit = TimeSpan.FromMilliseconds(300);
+
+    /// <summary>
+    /// Wait for a step of the stop, which never throws, no longer than
+    /// <paramref name="limit"/>: a broker that has stopped answering must not
+    /// hold it up. Whether it was done in time.
+    /// </summary>
+    private async Task<bool> WithinAsync(Task step, TimeSpan limit, string what)
+    {
+        if (await Task.WhenAny(step, Task.Delay(limit)) == step) return true;
+        _logger.LogWarning(
+            "Plugin {PluginId} could not {What} within {Limit} ms: the broker is not answering. It stops without waiting for it",
+            PluginId, what, limit.TotalMilliseconds);
+        return false;
     }
 
     private async Task Quietly(Task task, string what)
