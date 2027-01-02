@@ -48,6 +48,25 @@ public class StoppingTests
         Assert.Equal(4, said.Count);
     }
 
+    /// <summary>
+    /// A program that ends by cancelling the token RunAsync was given returned
+    /// from it at once: OnStop did not run and every device read online.
+    /// </summary>
+    [Fact]
+    public async Task CancellingRunAsyncStopsThePlugin()
+    {
+        var (c, said) = Client();
+        await c.SubscribeCommandsAsync("light.a");
+        var ran = false;
+        c.OnStop = () => { ran = true; return Task.CompletedTask; };
+        using var cts = new CancellationTokenSource();
+        var run = c.RunAsync(cts.Token);
+        cts.Cancel();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(ran);
+        Assert.Contains("homecore/devices/light/a/availability offline retain=True", said);
+    }
+
     [Fact]
     public async Task AnOnStopThatThrowsOrHangsStillMarksDevicesOffline()
     {

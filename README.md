@@ -797,6 +797,19 @@ here it is one.
 Use the `ForCommand` forms when responding to a command: they carry who caused
 the change, so the UI and the audit log can say so.
 
+They also carry the command's id, which homeCore takes as proof that the command
+was done. So use them for what came *of* the command, not for everything the device
+reports in the seconds after it: a lock told to lock that answered "jammed", or only
+reported its battery, counted as locked. The SDK leaves the id out when the state
+contradicts an attribute the command sets, or has none of them. For an action
+(`{"action": …}`) it can't tell, and believes you; when the change doesn't show the
+action was done, publish it with `PublishStatePartialAsync(id, patch, PluginClient.AskedByCommand(client.ChangeFromCommand(cmd)))`. A command done that
+shows in other attributes than it named needs its command result.
+
+homeCore takes any state as a sign of life and shows the device online from then on.
+For a device that is to read offline with new values, publish the state first and
+its offline after it. The debug log says when a state brings one back.
+
 ### Plugin
 
 | Member | Purpose |

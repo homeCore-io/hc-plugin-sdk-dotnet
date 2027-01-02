@@ -738,15 +738,34 @@ public sealed class PluginClient : IAsyncDisposable
         return PublishAsync(DeviceIds.DeviceTopic(deviceId, "state/partial"), payload, retain: false);
     }
 
-    /// <summary>Publish full device state caused by an inbound command.</summary>
+    /// <summary>
+    /// Publish full device state caused by an inbound command. homeCore takes it
+    /// as proof that the command was done, unless the state says otherwise: see
+    /// <see cref="PublishStatePartialForCommandAsync"/>.
+    /// </summary>
     public Task PublishStateForCommandAsync(
         string deviceId, object state, JsonElement commandPayload, string? fallbackSource = null)
     {
-        var change = ChangeFromCommand(commandPayload, fallbackSource);
+        var (change, _) = ChangeReported(deviceId, commandPayload, state, fallbackSource);
         return PublishStateAsync(deviceId, state, change);
     }
 
-    /// <summary>Publish partial device state caused by an inbound command.</summary>
+    /// <summary>
+    /// Publish partial device state caused by an inbound command: this is what
+    /// came of it.
+    /// </summary>
+    /// <remarks>
+    /// It carries the command's id, which homeCore takes as proof that the
+    /// command was done. So don't credit a command with everything the device
+    /// reports in the seconds after it: a lock told to lock that reported
+    /// <c>jammed</c>, or only its battery, counted as locked. The id is left
+    /// out when the patch contradicts an attribute the command sets, or has
+    /// none of them; who asked is said all the same. For an action
+    /// (<c>{"action": …}</c>) that can't be told, and the plugin is believed:
+    /// use <see cref="AskedByCommand"/> when the change doesn't show the action
+    /// was done. A command done that shows in other attributes than it named
+    /// needs its result: <see cref="PublishCommandResultAsync"/>.
+    /// </remarks>
     public Task PublishStatePartialForCommandAsync(
         string deviceId, object patch, JsonElement commandPayload, string? fallbackSource = null)
     {
@@ -2967,6 +2986,70 @@ public sealed class PluginClient : IAsyncDisposable
         foreach (var p in command.EnumerateObject())
             if (!CommandMetadataKeys.Contains(p.Name)) fields[p.Name] = p.Value.Clone();
         return fields;
+    }
+
+    /// <summary>
+    /// <paramref name="change"/> (from <see cref="ChangeFromCommand"/>) saying
+    /// who asked, without the command's ids: for a change that follows from a
+    /// command but does not show that it was done, such as a lock that jams on
+    /// being told to lock. Give it to <see cref="PublishStatePartialAsync"/>.
+    /// homeCore then says who was behind the change, and goes on waiting for the
+    /// command.
+    /// </summary>
+    public static JsonObject AskedByCommand(JsonObject change)
+    {
+        var who = (JsonObject)change.DeepClone();
+        who.Remove("correlation_id");
+        return who;
+    }
+
+    /// <summary>
+    /// Who asked for <paramref name="command"/>, for a report that follows from
+    /// it, and whether the report can show that it was done: the command's ids
+    /// are in the change only then.
+    /// </summary>
+    private (JsonObject Change, bool Done) ChangeReported(
+        string deviceId, JsonElement command, object report, string? fallbackSource)
+    {
+        var change = ChangeFromCommand(command, fallbackSource);
+        if (ShowsItWasDone(command, report)) return (change, true);
+        _logger.LogDebug(
+            "The state plugin {PluginId} publishes for a command to {DeviceId} does not show that it was done, so it goes out without the command's id. homeCore waits for a state that does, or for the command's result",
+            PluginId, deviceId);
+        return (AskedByCommand(change), false);
+    }
+
+    /// <summary>
+    /// Whether a report can be taken as showing that a command was done. Not
+    /// when it says otherwise of something the command set (<c>locked: false</c>
+    /// after a command to lock), nor when it says nothing of any of it (a lock's
+    /// battery level). Judged as homeCore judges a report without an id:
+    /// switches and words must be equal, and a number only has to be there. An
+    /// action names no attribute its report could be held against, so there the
+    /// plugin is believed. The same rules as the Rust SDK's (publisher.rs).
+    /// </summary>
+    private static bool ShowsItWasDone(JsonElement command, object report)
+    {
+        var asked = CommandFields(command);
+        if (asked.Count == 0 || asked.ContainsKey("action")) return true;
+        var said = report is JsonElement element ? element : JsonSerializer.SerializeToElement(report);
+        if (said.ValueKind != JsonValueKind.Object) return true;
+        var any = false;
+        foreach (var (name, want) in asked)
+        {
+            if (!said.TryGetProperty(name, out var got)) continue;
+            any = true;
+            var agrees = want.ValueKind switch
+            {
+                JsonValueKind.True or JsonValueKind.False => got.ValueKind == want.ValueKind,
+                JsonValueKind.String => got.ValueKind == JsonValueKind.String
+                    && string.Equals(got.GetString(), want.GetString(), StringComparison.OrdinalIgnoreCase),
+                JsonValueKind.Null => true,
+                _ => got.ValueKind != JsonValueKind.Null,
+            };
+            if (!agrees) return false;
+        }
+        return any;
     }
 
     /// <summary><paramref name="payload"/> carrying the command's id in
