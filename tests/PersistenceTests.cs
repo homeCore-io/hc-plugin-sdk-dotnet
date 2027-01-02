@@ -105,6 +105,23 @@ public class PersistenceTests : IDisposable
         Assert.True(tracker.Contains("light.01"));
     }
 
+    /// <summary>A removal that failed was only logged.</summary>
+    [Fact]
+    public async Task ReconcileSaysWhichDevicesItCouldNotRemoveAndKeepsThem()
+    {
+        var c = NewClient();
+        await c.SubscribeCommandsAsync("light.gone");
+        c.PublishSink = (_, _, _) => throw new InvalidOperationException("no connection");
+        var report = await c.ReconcileDevicesAsync(Array.Empty<string>());
+        Assert.Equal(new[] { "light.gone" }, report.Failed);
+        Assert.Empty(report.StaleUnregistered);
+
+        c.PublishSink = (_, _, _) => Task.CompletedTask;
+        report = await c.ReconcileDevicesAsync(Array.Empty<string>());
+        Assert.Equal(new[] { "light.gone" }, report.StaleUnregistered);
+        Assert.Empty(report.Failed);
+    }
+
     [Fact]
     public async Task ReconcileReportsIdsItNeverRegistered()
     {

@@ -1118,6 +1118,7 @@ public sealed class PluginClient : IAsyncDisposable
         var unknown = liveSet.Except(known).OrderBy(x => x, StringComparer.Ordinal).ToList();
 
         var unregistered = new List<string>(stale.Count);
+        var failed = new List<string>();
         foreach (var deviceId in stale)
         {
             try
@@ -1131,6 +1132,7 @@ public sealed class PluginClient : IAsyncDisposable
             catch (Exception ex)
             {
                 // One failure must not stop the rest.
+                failed.Add(deviceId);
                 _logger.LogWarning(
                     "Plugin {PluginId} could not remove device {DeviceId} from homeCore, though its system no longer reports it: {Error}. It stays in the plugin's list and is tried again at the next check",
                     PluginId, deviceId, ex.Message);
@@ -1148,6 +1150,7 @@ public sealed class PluginClient : IAsyncDisposable
         {
             StaleUnregistered = unregistered,
             UnknownInLive = unknown,
+            Failed = failed,
         };
     }
 

@@ -940,6 +940,9 @@ like the bug it exists to prevent, except the devices were fine. Track an
 "everything succeeded" flag across your per-source loop and pass the live set
 only when it holds.
 
+`report.Failed` lists the devices that could not be removed. They stay in the list, and
+the next reconcile tries them again.
+
 Plugins whose upstream reports irregularly — battery sensors that go quiet for
 hours — should enable persistence but skip auto-reconcile. An operator can clear
 zombies with `DELETE /api/v1/plugins/{id}/devices`.

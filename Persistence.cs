@@ -18,6 +18,12 @@ public sealed record ReconcileReport
     /// diagnosis, no action taken.
     /// </summary>
     public IReadOnlyList<string> UnknownInLive { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Should have been unregistered and could not be. They stay in the plugin's
+    /// list, so the next reconcile tries them again. Each is logged.
+    /// </summary>
+    public IReadOnlyList<string> Failed { get; init; } = Array.Empty<string>();
 }
 
 /// <summary>
