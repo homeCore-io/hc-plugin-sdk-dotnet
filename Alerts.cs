@@ -218,6 +218,18 @@ internal sealed class AlertTracker
         }
     }
 
+    /// <summary>What is held for <paramref name="topic"/> now, if anything.</summary>
+    internal string? Held(string topic)
+    {
+        lock (_lock) return _held.GetValueOrDefault(topic);
+    }
+
+    /// <summary>Hold nothing for <paramref name="topic"/> any more.</summary>
+    internal void Forget(string topic)
+    {
+        lock (_lock) _held.Remove(topic);
+    }
+
     internal IReadOnlyList<KeyValuePair<string, string>> Snapshot()
     {
         lock (_lock) return _held.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToList();

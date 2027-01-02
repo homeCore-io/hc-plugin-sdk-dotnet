@@ -191,6 +191,12 @@ public sealed class PluginClient : IAsyncDisposable
     internal TimeSpan DeviceChangeQuiet { get; set; } = TimeSpan.FromSeconds(2);
     internal TimeSpan DeviceChangeMaxWait { get; set; } = TimeSpan.FromSeconds(5);
 
+    // After a reconnect a heartbeat goes out this long after: the broker has
+    // said "offline" for the plugin (its Last Will). Not at once, as a broker
+    // that still held the old connection says it while it takes the new one.
+    // As the Rust SDK does.
+    internal TimeSpan ReconnectedBeat { get; set; } = TimeSpan.FromSeconds(1);
+
     // The heartbeat owed for a burst of device changes: its timer, and when
     // the burst began (Environment.TickCount64), or null when none is owed.
     private readonly object _deviceBeatLock = new();
@@ -213,6 +219,14 @@ public sealed class PluginClient : IAsyncDisposable
     // asked for again on every connect: the session is clean, so a reconnected
     // broker has forgotten them.
     private readonly HashSet<string> _stateDevices = new(StringComparer.Ordinal);
+    // Devices of its own whose commands it has asked for on this connection.
+    private readonly HashSet<string> _commandsAsked = new(StringComparer.Ordinal);
+    // Held from changing any of these, or the set of devices, until the
+    // subscription that follows is on its way: a topic dropped while a
+    // reconnect asks for everything again must not be asked for after all.
+    private readonly object _followLock = new();
+    // The same for the alerts held and their publishes.
+    private readonly object _alertsLock = new();
     private readonly Dictionary<string, StreamContext> _activeStreams = new();
     private readonly object _streamsLock = new();
 
@@ -529,6 +543,8 @@ public sealed class PluginClient : IAsyncDisposable
             "Plugin {PluginId} connected to homeCore's broker at {Host}:{Port}; subscribing to its topics and publishing its alerts",
             PluginId, _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
         await AfterConnectAsync(ct);
+        // Dropped again before _mqttOptions was set, when nothing reconnects.
+        if (!_mqtt.IsConnected && !_closing) StartReconnecting();
     }
 
     /// <summary>The options every connect uses, the first and each reconnect.</summary>
@@ -602,35 +618,87 @@ public sealed class PluginClient : IAsyncDisposable
         // the same devices again — idempotent, but this covers lazy
         // registration. There is deliberately no `homecore/devices/+/cmd`
         // wildcard here: it delivered every other plugin's commands to this one.
-        var known = _devices.Snapshot().OrderBy(x => x, StringComparer.Ordinal).ToList();
-        foreach (var deviceId in known)
-            await SubscribeCommandsAsync(deviceId);
-
-        // And the other devices whose state this plugin follows.
+        // And the other devices whose state this plugin follows. Each is
+        // looked at as its turn comes, so what the plugin drops meanwhile
+        // stays dropped.
+        var asked = new List<Task>();
         List<string> followed;
-        lock (_stateDevices) followed = _stateDevices.Order(StringComparer.Ordinal).ToList();
-        foreach (var deviceId in followed)
+        lock (_followLock)
         {
-            await SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state"), ct);
-            await SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state/partial"), ct);
+            _commandsAsked.Clear();
+            followed = _stateDevices.Order(StringComparer.Ordinal).ToList();
         }
+        foreach (var deviceId in _devices.Snapshot().Order(StringComparer.Ordinal))
+            lock (_followLock)
+                if (_devices.Contains(deviceId))
+                    asked.Add(AskAgainAsync(AskForCommandsAsync(deviceId), $"the commands of {deviceId}"));
+        foreach (var deviceId in followed)
+            lock (_followLock)
+                if (_stateDevices.Contains(deviceId))
+                    asked.Add(AskAgainAsync(AskForStateAsync(deviceId), $"the state of {deviceId}"));
+        await Task.WhenAll(asked);
 
         // Say the alerts again: a restarted core's broker has forgotten them.
         await RepublishAlertsAsync();
 
         if (_mgmt is not null)
         {
-            await SubscribeTopicAsync($"homecore/plugins/{PluginId}/manage/cmd", ct);
+            await AskAgainAsync(
+                SubscribeTopicAsync($"homecore/plugins/{PluginId}/manage/cmd", ct), "homeCore's management commands");
             await PublishCapabilitiesAsync();
         }
 
-        if (OnConnected is not null)
-            await OnConnected.Invoke();
+        if (OnConnected is { } hooks)
+            foreach (var hook in hooks.GetInvocationList().Cast<Func<Task>>())
+                await hook();
 
         // The set of devices changed while there was no connection: say the
         // new count now rather than at the next regular heartbeat.
         if (_deviceBeatOwed) await SendDeviceBeatAsync();
     }
+
+    /// <summary>
+    /// One of the subscriptions of a new connection. One that fails is said
+    /// and does not stop the rest, unless the connection is gone again.
+    /// </summary>
+    private async Task AskAgainAsync(Task asking, string what)
+    {
+        try { await asking; }
+        catch (Exception ex) when (_mqtt.IsConnected)
+        {
+            _logger.LogError(
+                "Plugin {PluginId} could not subscribe to {What} after connecting: {Error}. None of it reaches the plugin until the next reconnect",
+                PluginId, what, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Subscribe to a device's commands, once per connection: a plugin that
+    /// registers its devices on every connect asked for each twice. Called
+    /// with <c>_followLock</c> held.
+    /// </summary>
+    private async Task AskForCommandsAsync(string deviceId)
+    {
+        if (!_mqtt.IsConnected || !_commandsAsked.Add(deviceId)) return;
+        var topic = DeviceIds.DeviceTopic(deviceId, "cmd");
+        var granted = false;
+        try
+        {
+            await SubscribeTopicAsync(topic);
+            granted = !_subscriptions.Refused.Contains(topic);
+        }
+        finally
+        {
+            // Or asking once more would do nothing.
+            if (!granted)
+                lock (_followLock) _commandsAsked.Remove(deviceId);
+        }
+    }
+
+    /// <summary>Subscribe to a device's state, whole and partial.</summary>
+    private Task AskForStateAsync(string deviceId) => Task.WhenAll(
+        SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state")),
+        SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state/partial")));
 
     // ── State Publishing ──────────────────────────────────────────────────
 
@@ -828,19 +896,34 @@ public sealed class PluginClient : IAsyncDisposable
     private async Task PublishAlertsAsync(string topic, IEnumerable<PluginAlert> alerts)
     {
         var payload = AlertWire.Serialize(alerts);
-        _alerts.Hold(topic, payload);
-        if (PublishSink is null && !_mqtt.IsConnected) return; // said on connect
-        await PublishRawAsync(topic, payload, retain: true);
+        Task sending;
+        lock (_alertsLock)
+        {
+            _alerts.Hold(topic, payload);
+            if (PublishSink is null && !_mqtt.IsConnected) return; // said on connect
+            sending = PublishRawAsync(topic, payload, retain: true);
+        }
+        await sending;
         _alerts.Delivered(topic, payload);
     }
 
     private async Task RepublishAlertsAsync()
     {
-        foreach (var (topic, payload) in _alerts.Snapshot())
+        foreach (var (topic, _) in _alerts.Snapshot())
         {
             try
             {
-                await PublishRawAsync(topic, payload, retain: true);
+                string payload;
+                Task sending;
+                // Looked at as its turn comes: an alert cleared since the
+                // list was read was said again after its clearing.
+                lock (_alertsLock)
+                {
+                    if (_alerts.Held(topic) is not { } held) continue;
+                    payload = held;
+                    sending = PublishRawAsync(topic, payload, retain: true);
+                }
+                await sending;
                 _alerts.Delivered(topic, payload);
             }
             catch (Exception ex)
@@ -960,18 +1043,24 @@ public sealed class PluginClient : IAsyncDisposable
     public Task SubscribeCommandsAsync(string deviceId)
     {
         DeviceIds.Require(deviceId);
-        _devices.Add(deviceId);
-        if (!_mqtt.IsConnected) return Task.CompletedTask;
-        return SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "cmd"));
+        lock (_followLock)
+        {
+            _devices.Add(deviceId);
+            return AskForCommandsAsync(deviceId);
+        }
     }
 
     /// <summary>Stop receiving commands for one device.</summary>
     public Task UnsubscribeCommandsAsync(string deviceId)
     {
-        _devices.Remove(deviceId);
-        return _mqtt.IsConnected
-            ? _mqtt.UnsubscribeAsync(DeviceIds.DeviceTopic(deviceId, "cmd"))
-            : Task.CompletedTask;
+        lock (_followLock)
+        {
+            _devices.Remove(deviceId);
+            _commandsAsked.Remove(deviceId);
+            return _mqtt.IsConnected
+                ? _mqtt.UnsubscribeAsync(DeviceIds.DeviceTopic(deviceId, "cmd"))
+                : Task.CompletedTask;
+        }
     }
 
     /// <summary>
@@ -1078,14 +1167,17 @@ public sealed class PluginClient : IAsyncDisposable
     /// </exception>
     public async Task SubscribeStateAsync(string deviceId)
     {
-        var topic = DeviceIds.DeviceTopic(deviceId, "state");
-        var partial = DeviceIds.DeviceTopic(deviceId, "state/partial");
-        lock (_stateDevices) _stateDevices.Add(deviceId);
-        // Kept until UnsubscribeStateAsync and asked for again on every
-        // connect, so it can be called before ConnectAsync too.
-        if (!_mqtt.IsConnected) return;
-        await SubscribeTopicAsync(topic);
-        await SubscribeTopicAsync(partial);
+        DeviceIds.Require(deviceId);
+        Task asking;
+        lock (_followLock)
+        {
+            _stateDevices.Add(deviceId);
+            // Kept until UnsubscribeStateAsync and asked for again on every
+            // connect, so it can be called before ConnectAsync too.
+            if (!_mqtt.IsConnected) return;
+            asking = AskForStateAsync(deviceId);
+        }
+        await asking;
     }
 
     /// <summary>Stop receiving state for a device.</summary>
@@ -1093,10 +1185,14 @@ public sealed class PluginClient : IAsyncDisposable
     {
         var topic = DeviceIds.DeviceTopic(deviceId, "state");
         var partial = DeviceIds.DeviceTopic(deviceId, "state/partial");
-        lock (_stateDevices) _stateDevices.Remove(deviceId);
-        if (!_mqtt.IsConnected) return;
-        await _mqtt.UnsubscribeAsync(topic);
-        await _mqtt.UnsubscribeAsync(partial);
+        Task dropping;
+        lock (_followLock)
+        {
+            _stateDevices.Remove(deviceId);
+            if (!_mqtt.IsConnected) return;
+            dropping = Task.WhenAll(_mqtt.UnsubscribeAsync(topic), _mqtt.UnsubscribeAsync(partial));
+        }
+        await dropping;
     }
 
     /// <summary>
@@ -1113,6 +1209,16 @@ public sealed class PluginClient : IAsyncDisposable
     /// <summary>Unregister a device: clear retained topics and publish unregister message.</summary>
     public async Task UnregisterDeviceAsync(string deviceId)
     {
+        var alerts = DeviceIds.DeviceTopic(deviceId, "alerts");
+        Task clearing;
+        lock (_alertsLock)
+        {
+            // Or they would be said again at every connect, of a device that
+            // is gone.
+            _alerts.Forget(alerts);
+            clearing = ClearRetainedAsync(alerts);
+        }
+        await clearing;
         await ClearRetainedAsync(DeviceIds.DeviceTopic(deviceId, "state"));
         await ClearRetainedAsync(DeviceIds.DeviceTopic(deviceId, "availability"));
         await ClearRetainedAsync(DeviceIds.DeviceTopic(deviceId, "schema"));
@@ -1436,6 +1542,7 @@ public sealed class PluginClient : IAsyncDisposable
                 "Plugin {PluginId} reconnected, but subscribing to its topics again or republishing failed: {Error}. Some commands or settings may not reach it until the next reconnect",
                 PluginId, ex.Message);
         }
+        _ = BeatAgainSoonAsync();
         // Dropped again before the flag was cleared, when no disconnect
         // started a loop of its own.
         if (!_mqtt.IsConnected && !_closing)
@@ -2157,6 +2264,24 @@ public sealed class PluginClient : IAsyncDisposable
             _deviceBeatOwed = true;
             _logger.LogWarning(
                 "Plugin {PluginId} could not send the heartbeat that follows a change to its devices: {Error}. homeCore keeps the old device count until the next regular heartbeat or the next connection, whichever comes first",
+                PluginId, ex.Message);
+        }
+    }
+
+    /// <summary>Say the plugin is back; see <see cref="ReconnectedBeat"/>.</summary>
+    private async Task BeatAgainSoonAsync()
+    {
+        try
+        {
+            await Task.Delay(ReconnectedBeat);
+            // Gone again: the next connection sends its own.
+            if (_mqtt.IsConnected) await PublishHeartbeatAsync();
+        }
+        catch (Exception ex)
+        {
+            // Nothing awaits this task.
+            _logger.LogDebug(
+                "Plugin {PluginId} could not send the heartbeat that says it is back: {Error}. The next connection or the next regular heartbeat says so",
                 PluginId, ex.Message);
         }
     }
