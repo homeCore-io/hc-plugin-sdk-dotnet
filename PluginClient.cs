@@ -535,7 +535,7 @@ public sealed class PluginClient : IAsyncDisposable
 
     private async Task ConnectOnceAsync(CancellationToken ct)
     {
-        Supervised.Watch(_options.PluginId, _logger);
+        Supervised.Watch(_options.PluginId, _logger, StopAsync);
         WatchStopSignals();
         var mqttOptions = BuildMqttOptions();
         await _mqtt.ConnectAsync(mqttOptions, ct);
@@ -1301,7 +1301,9 @@ public sealed class PluginClient : IAsyncDisposable
     // ── Event Loop ────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Block until cancellation. The MQTT client handles messages via events.
+    /// Block until the plugin is stopped, or until <paramref name="ct"/> is
+    /// cancelled, which stops it as <see cref="StopAsync"/> does. The MQTT
+    /// client handles messages via events.
     /// </summary>
     public async Task RunAsync(CancellationToken ct = default)
     {
@@ -1315,6 +1317,9 @@ public sealed class PluginClient : IAsyncDisposable
         {
             _logger.LogInformation(
                 "Plugin {PluginId} shutting down: the cancellation token given to RunAsync was cancelled", PluginId);
+            // OnStop included: it used to return here, and the program ended
+            // with nothing left safe and every device reading online.
+            await Task.WhenAny(StopAsync(), Task.Delay(StopDeadline));
         }
     }
 

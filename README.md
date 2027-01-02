@@ -839,7 +839,9 @@ the change, so the UI and the audit log can say so.
 kill it 2 seconds later. After `ConnectAsync`, SIGTERM and Ctrl-C run
 `StopAsync()`: your `OnStop`, then every registered device offline, the plugin
 offline, and a disconnect. Then the process exits. Called directly,
-`StopAsync()` ends `RunAsync()` and leaves the process running.
+`StopAsync()` ends `RunAsync()` and leaves the process running. It also runs when
+the token given to `RunAsync` is cancelled, and when the homeCore that started the
+plugin has died; the process then ends.
 
 ## Log forwarding
 

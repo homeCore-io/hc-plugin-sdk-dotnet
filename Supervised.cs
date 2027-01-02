@@ -48,6 +48,34 @@ public static class Supervised
             Interlocked.CompareExchange(ref _startedBy, GetPpid(), 0);
     }
 
+    private static readonly List<Func<Task>> Stops = new();
+
+    /// <summary>
+    /// <see cref="Watch(string, ILogger)"/>, with what stops this plugin: run
+    /// once core has gone, as on SIGTERM. What a plugin leaves safe in its
+    /// <c>OnStop</c> need not go through core.
+    /// </summary>
+    internal static void Watch(string pluginId, ILogger logger, Func<Task> stop)
+    {
+        lock (Stops) Stops.Add(stop);
+        Watch(pluginId, logger);
+    }
+
+    /// <summary>Every plugin's own stop, for no longer than it may take.</summary>
+    private static void StopAll()
+    {
+        Func<Task>[] stops;
+        lock (Stops) stops = Stops.ToArray();
+        try
+        {
+            Task.WhenAll(stops.Select(stop => Task.Run(stop))).Wait(PluginClient.StopDeadline);
+        }
+        catch (AggregateException)
+        {
+            // Each stop has said what went wrong with it.
+        }
+    }
+
     /// <summary>Start watching, once per process, if core is the parent.</summary>
     public static void Watch(string pluginId, ILogger logger)
     {
@@ -72,7 +100,9 @@ public static class Supervised
             while (true)
             {
                 Thread.Sleep(Every);
-                if (GetPpid() != core) StopWithCore(pluginId, core.Value, logger);
+                if (GetPpid() == core) continue;
+                StopAll();
+                StopWithCore(pluginId, core.Value, logger);
             }
         })
         {
