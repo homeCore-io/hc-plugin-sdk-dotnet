@@ -115,6 +115,26 @@ public class PersistenceTests : IDisposable
         Assert.Empty(report.StaleUnregistered);
     }
 
+    /// <summary>
+    /// They wrote one temporary file together, and the one with the older list
+    /// could move its file last: after a restart a device that had gone was
+    /// not removed from homeCore.
+    /// </summary>
+    [Fact]
+    public void DevicesRegisteredByManyTasksAreAllInTheList()
+    {
+        var log = new CommandTests.Lines();
+        for (var round = 0; round < 5; round++)
+        {
+            File.Delete(Scoped);
+            var tracker = new DeviceTracker(log);
+            tracker.EnablePersistence(Scoped);
+            Parallel.For(0, 200, new ParallelOptions { MaxDegreeOfParallelism = 8 }, n => tracker.Add($"light.d{n}"));
+            Assert.Equal(200, JsonSerializer.Deserialize<List<string>>(File.ReadAllText(Scoped))!.Count);
+        }
+        Assert.Empty(log.Warnings);
+    }
+
     [Fact]
     public async Task ACorruptSnapshotIsSurvivable()
     {
