@@ -133,6 +133,33 @@ public class SettlingTests
             Sent(Partial(40, "a", press), Partial(35, "a", "{\"level\":2}")));
     }
 
+    /// <summary>
+    /// What a button did is not cleared either. A whole state keeps it, called
+    /// known.
+    /// </summary>
+    [Fact]
+    public void AnOldButtonPressIsToldAsKnownAndASwitchsPositionAsItIs()
+    {
+        var sent = Sent(
+            Partial(40, "a", "{\"button_2\":\"press\",\"pushed\":2,\"last_button\":2}"),
+            Partial(40, "a", "{\"pushed\":null}"),
+            Partial(39, "a", "{\"button_2\":\"release\",\"released\":2}"),
+            Partial(39, "a", "{\"released\":null}"),
+            Partial(5, "a", "{\"button_2\":\"press\"}"));
+        Assert.Equal(2, sent.Count);
+        Assert.True(JsonNode.DeepEquals(
+            Body(sent[0]),
+            JsonNode.Parse("{\"last_button\":2,\"pushed\":null,\"button_2\":\"release\",\"released\":null,\"_hc\":{\"known\":[\"button_2\"]}}")),
+            sent[0]);
+        Assert.Equal("a/state/partial={\"button_2\":\"press\"}", sent[1]);
+
+        const string state = "\"button_2\":\"hold\",\"button_3\":1,\"button_up\":\"x\",\"battery_pct\":80";
+        Assert.Equal(
+            new[] { $"a/state={{{state},\"_hc\":{{\"known\":[\"button_2\"]}}}}" },
+            Sent(Whole(40, "a", $"{{{state}}}")));
+        Assert.Equal(new[] { $"a/state={{{state}}}" }, Sent(Whole(5, "a", $"{{{state}}}")));
+    }
+
     [Fact]
     public void WhatOldPartialsRemoveAddsUpAndOldIdsAreNotPutOnNewerChanges()
     {

@@ -120,6 +120,16 @@ internal static class Settling
         public bool Ends => Gone || Value is null || Value.GetValueKind() == JsonValueKind.False;
     }
 
+    /// <summary>
+    /// Whether an attribute says what a button did: <c>button_2: "press"</c>. One
+    /// that is a number is a switch's position (Matter's latching ones), and
+    /// stays one.
+    /// </summary>
+    private static bool IsPress(string name, JsonNode? value) =>
+        name.StartsWith("button_", StringComparison.Ordinal) && name.Length > "button_".Length
+        && name.AsSpan("button_".Length).IndexOfAnyExceptInRange('0', '9') < 0
+        && value?.GetValueKind() == JsonValueKind.String;
+
     /// <summary>One message of a device's state, read.</summary>
     private sealed class Step
     {
@@ -129,10 +139,13 @@ internal static class Settling
             Device = Whole ? item.Held.Topic : item.Held.Topic[..^"/partial".Length];
             Old = old;
             Body = body;
-            var momentary = old ? Names(body, "momentary") : new List<string>();
+            if (!old) return;
+            var momentary = Names(body, "momentary");
+            momentary.AddRange(body.Where(p => IsPress(p.Key, p.Value)).Select(p => p.Key));
             if (momentary.Count == 0) return;
-            // What the plugin called momentary (a remote's last_press) is told
-            // as what is known now, which starts no rule.
+            // What the plugin called momentary (a remote's last_press), and
+            // where a remote's button is (button_2), is told as what is known
+            // now, which starts no rule.
             var known = Names(body, "known").Concat(momentary).ToList();
             SetNames(body, "momentary", Array.Empty<string>());
             SetNames(body, "known", known);
