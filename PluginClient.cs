@@ -464,6 +464,7 @@ public sealed class PluginClient : IAsyncDisposable
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? NullLogger.Instance;
+        Supervised.NoteParent();
         _deviceBeatTimer = new Timer(_ => DeviceBeatDue(), null, Timeout.Infinite, Timeout.Infinite);
         _devices = new DeviceTracker(_logger, OnDevicesChanged);
         _unsent = new Unsent(_options.PluginId, _logger);
