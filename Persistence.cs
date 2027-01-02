@@ -18,6 +18,12 @@ public sealed record ReconcileReport
     /// diagnosis, no action taken.
     /// </summary>
     public IReadOnlyList<string> UnknownInLive { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// Should have been unregistered and could not be. They stay in the plugin's
+    /// list, so the next reconcile tries them again. Each is logged.
+    /// </summary>
+    public IReadOnlyList<string> Failed { get; init; } = Array.Empty<string>();
 }
 
 /// <summary>
@@ -42,6 +48,10 @@ internal sealed class DeviceTracker
     private readonly HashSet<string> _ids = new();
     private readonly ILogger _logger;
     private string? _path;
+    // One save at a time, from reading the set to moving the file: two at once
+    // wrote one temp file together, or the one with the older list moved its
+    // file last.
+    private readonly object _saveLock = new();
     // Called, outside the lock, after a device joined or left the set.
     private readonly Action? _onChange;
 
@@ -179,6 +189,8 @@ internal sealed class DeviceTracker
         get { lock (_lock) return _ids.Count; }
     }
 
+    private static readonly JsonSerializerOptions Indented = new() { WriteIndented = true };
+
     private void Save()
     {
         if (_path is null) return;
@@ -187,17 +199,18 @@ internal sealed class DeviceTracker
             var dir = Path.GetDirectoryName(_path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-            List<string> ordered;
-            lock (_lock) ordered = _ids.OrderBy(x => x, StringComparer.Ordinal).ToList();
+            lock (_saveLock)
+            {
+                var ordered = Snapshot().Order(StringComparer.Ordinal).ToList();
 
-            // Write to a temp file in the same directory and move, so a crash
-            // mid-write cannot leave a truncated snapshot that reads as "this
-            // plugin registered nothing" and retires every device on the next
-            // reconcile.
-            var tmp = _path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(
-                ordered, new JsonSerializerOptions { WriteIndented = true }));
-            File.Move(tmp, _path, overwrite: true);
+                // Write to a temp file in the same directory and move, so a
+                // crash mid-write cannot leave a truncated snapshot that reads
+                // as "this plugin registered nothing" and retires every device
+                // on the next reconcile.
+                var tmp = _path + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(ordered, Indented));
+                File.Move(tmp, _path, overwrite: true);
+            }
         }
         catch (Exception ex)
         {

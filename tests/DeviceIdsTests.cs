@@ -303,6 +303,7 @@ public class DeviceIdsTests
             "homecore/devices/hue/x/schema",
             "homecore/devices/hue/x/alerts",
             "homecore/devices/hue/x/cmd/result",
+            "homecore/devices/hue/x/alerts",
             "homecore/devices/hue/x/state",
             "homecore/devices/hue/x/availability",
             "homecore/devices/hue/x/schema",

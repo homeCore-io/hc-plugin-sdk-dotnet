@@ -126,7 +126,7 @@ reference.
 
 ```bash
 # from the folder that holds your plugin's project folder
-git clone --branch v0.4.19 https://github.com/homeCore-io/hc-plugin-sdk-dotnet
+git clone --branch v0.5.0 https://github.com/homeCore-io/hc-plugin-sdk-dotnet
 cd hc-mylight
 dotnet add reference ../hc-plugin-sdk-dotnet/HomeCoreSdk.csproj
 ```
@@ -243,15 +243,21 @@ and Node.js SDKs do:
    management topic, says your alerts and manifest again, and fires
    `OnConnected`, so the plugin registers its devices and calls
    `EnableManagementAsync` as it did the first time. That replaces the
-   heartbeat loop, so there is still exactly one.
+   heartbeat loop, so there is still exactly one. With management on, a
+   heartbeat a second later says the plugin is back.
 
 What the connection failed with is not lost. A publish made while there is no
 connection, or sent and not yet acknowledged when it failed, goes out on the
-next one, oldest first and before anything newer. A retained topic (state,
-availability, alerts) keeps only its latest message, at most 1024 are held
+next one, oldest first and before anything newer. What a device said in the last
+30 seconds goes as it was said, step by step, so a button press in a short outage
+is not lost. What is older is made one, with the newest value of each attribute;
+but a leak, smoke or carbon monoxide is told however long ago it was, and so is
+its end. A command's result or an event is not sent once it is 30 seconds old. Of
+other retained topics (availability, alerts) the latest is sent. A publish waits for the broker's answer for a second at most; after that the
+plugin goes on, and the SDK sees to it. At most 1024 are held
 (the oldest go first, and the log says so), and a message that fails 3 times
-on the wire is dropped and logged. Heartbeats and forwarded log lines are not
-held. Messages still held when the plugin stops are not sent.
+on the wire is dropped and logged. Of the forwarded log lines the newest 200 of
+the last 30 seconds are sent, after all the rest. Heartbeats are not held. Messages still held when the plugin stops are not sent.
 
 A message larger than homeCore's broker accepts (`PluginClient.MaxPublishBytes`,
 256 KiB with its topic) is not sent: the publish throws
@@ -332,7 +338,24 @@ client.SetDiagnostics(new JsonObject { ["bridges_reachable"] = 2 }); // replaces
 
 **Dropped commands.** Call `client.DroppedCommand()` wherever you throw a
 command away (a full queue, a device that isn't ready). The SDK counts one
-itself when an `OnCommand` handler throws; it logs the exception and carries on.
+itself when an `OnCommand` handler throws; it logs the exception, tells homeCore
+the command failed (code `internal`) and carries on.
+
+**Commands you never see.** Some are not handed to `OnCommand`, each with a
+warning in the log:
+
+- a *retained* one. The broker sends it again whenever the plugin subscribes,
+  so it would run at every reconnect. homeCore never sends one; whoever did
+  should clear the topic with an empty retained message.
+- one that is not JSON.
+- one that arrives once the plugin is stopping. homeCore is told it failed,
+  code `stopping`.
+
+**Keep handlers quick.** The plugin hears one message at a time: until
+`OnCommand` or `OnState` has finished, the next waits. Hand slow work to a task
+of its own. A handler that takes over a second is said in the log, once for
+each kind. Actions and `OnSetConfig` run on tasks of their own, so they can run
+at the same time as a command.
 
 **Command results.** Once you have acted on a command, you can say how it
 went: `ok: false` marks the command failed and shows your message to the
@@ -779,6 +802,19 @@ here it is one.
 Use the `ForCommand` forms when responding to a command: they carry who caused
 the change, so the UI and the audit log can say so.
 
+They also carry the command's id, which homeCore takes as proof that the command
+was done. So use them for what came *of* the command, not for everything the device
+reports in the seconds after it: a lock told to lock that answered "jammed", or only
+reported its battery, counted as locked. The SDK leaves the id out when the state
+contradicts an attribute the command sets, or has none of them. For an action
+(`{"action": …}`) it can't tell, and believes you; when the change doesn't show the
+action was done, publish it with `PublishStatePartialAsync(id, patch, PluginClient.AskedByCommand(client.ChangeFromCommand(cmd)))`. A command done that
+shows in other attributes than it named needs its command result.
+
+homeCore takes any state as a sign of life and shows the device online from then on.
+For a device that is to read offline with new values, publish the state first and
+its offline after it. The debug log says when a state brings one back.
+
 ### Plugin
 
 | Member | Purpose |
@@ -821,7 +857,9 @@ the change, so the UI and the audit log can say so.
 kill it 2 seconds later. After `ConnectAsync`, SIGTERM and Ctrl-C run
 `StopAsync()`: your `OnStop`, then every registered device offline, the plugin
 offline, and a disconnect. Then the process exits. Called directly,
-`StopAsync()` ends `RunAsync()` and leaves the process running.
+`StopAsync()` ends `RunAsync()` and leaves the process running. It also runs when
+the token given to `RunAsync` is cancelled, and when the homeCore that started the
+plugin has died; the process then ends.
 
 ## Log forwarding
 
@@ -919,6 +957,9 @@ live devices behind a temporarily unreachable upstream — which looks exactly
 like the bug it exists to prevent, except the devices were fine. Track an
 "everything succeeded" flag across your per-source loop and pass the live set
 only when it holds.
+
+`report.Failed` lists the devices that could not be removed. They stay in the list, and
+the next reconcile tries them again.
 
 Plugins whose upstream reports irregularly — battery sensors that go quiet for
 hours — should enable persistence but skip auto-reconcile. An operator can clear

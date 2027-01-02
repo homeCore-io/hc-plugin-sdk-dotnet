@@ -9,13 +9,14 @@
 // every network hiccup cost some.
 //
 // Unsent holds those publishes and sends them once the broker has accepted
-// the next connection. The rules are the Rust SDK's (core/sdk/rust/src/unsent.rs):
+// the next connection. The rules are the Rust SDK's (core/sdk/rust/src/outbox.rs):
 //
 // - Order is kept. Every publish gets a number as it is made, held ones are
 //   sent lowest first, and while any are held a new publish joins the line
 //   behind them instead of going out ahead.
-// - A retained topic keeps its latest message only: the older ones would be
-//   replaced the moment they arrived.
+// - What a device said in the last 30 seconds is sent as it was said, step by
+//   step, and what is older as what it comes to: see Settling.cs. The age
+//   counts from when the plugin said it.
 // - Nothing is retried for ever. A publish that was on the wire MaxSends
 //   times when sending it failed is dropped as the likely cause, and no more
 //   than MaxHeld are held. Each of these is logged.
@@ -50,13 +51,23 @@ internal sealed class Unsent
             Topic = topic;
             Payload = payload;
             Retain = retain;
+            Kind = Settling.KindOf(topic, retain);
         }
 
         /// <summary>The order it was made in.</summary>
-        public long Seq { get; }
+        public long Seq { get; set; }
         public string Topic { get; }
-        public byte[] Payload { get; }
+        public byte[] Payload { get; private set; }
         public bool Retain { get; }
+        public Settling.Kind Kind { get; }
+
+        /// <summary>When it was made (<see cref="Environment.TickCount64"/>).</summary>
+        public long Made { get; set; } = Environment.TickCount64;
+
+        /// <summary>On its way to the broker now: it is left alone.</summary>
+        public bool Sending { get; set; }
+
+        public void Say(byte[] payload) => Payload = payload;
 
         /// <summary>How often sending it failed while it was on the wire.</summary>
         public int Sent { get; set; }
@@ -68,6 +79,7 @@ internal sealed class Unsent
     // To send, lowest Seq first.
     private readonly List<Held> _waiting = new();
     private long _seq;
+    private long _settledAt;
     // A flush is running, and whether it was asked for again meanwhile.
     private bool _flushing;
     private bool _again;
@@ -113,38 +125,22 @@ internal sealed class Unsent
     public void Add(Held held)
     {
         bool first;
-        var replaced = false;
         int dropped;
         int count;
         lock (_lock)
         {
-            if (held.Retain)
-            {
-                // The latest message of a retained topic; the earlier ones go.
-                if (_waiting.Any(h => h.Retain && h.Topic == held.Topic && h.Seq > held.Seq))
-                    replaced = true;
-                else
-                    _waiting.RemoveAll(h => h.Retain && h.Topic == held.Topic);
-            }
-            if (!replaced)
-            {
-                var at = _waiting.FindIndex(h => h.Seq > held.Seq);
-                _waiting.Insert(at < 0 ? _waiting.Count : at, held);
-            }
-            dropped = Trim();
+            var at = _waiting.FindLastIndex(h => h.Seq < held.Seq);
+            _waiting.Insert(at + 1, held);
+            dropped = _waiting.Count > MaxHeld ? Settle() : 0;
             count = _waiting.Count;
             first = !_said;
             _said = true;
         }
         if (dropped > 0)
             _logger.LogError(
-                "Plugin {PluginId} dropped the {Dropped} oldest messages it was holding for its next connection: more than {Limit} have piled up while it is not connected. Reports that are not kept by the broker went first; homeCore does not get them",
+                "Plugin {PluginId} dropped the {Dropped} oldest messages it was holding for its next connection, events and command results first: more than {Limit} have piled up while it is not connected. homeCore does not get them",
                 _pluginId, dropped, MaxHeld);
-        if (replaced)
-            _logger.LogDebug(
-                "Plugin {PluginId} is not holding its message on {Topic}: a newer one for the same kept topic is already held, and replaces it",
-                _pluginId, held.Topic);
-        else if (first)
+        if (first)
             _logger.LogWarning(
                 "Plugin {PluginId} could not send its message on {Topic}: it has no connection to homeCore's broker. This message and those that follow are held and sent, oldest first, once it has connected again",
                 _pluginId, held.Topic);
@@ -155,21 +151,47 @@ internal sealed class Unsent
     }
 
     /// <summary>
-    /// Bring the line down to <see cref="MaxHeld"/>: the oldest that the
-    /// broker does not keep first, then the oldest. How many went.
+    /// Make what is held what is to be sent (<see cref="Settling.Settle"/>),
+    /// and no more than <see cref="MaxHeld"/>: steps are made one before their
+    /// time first, and then what is for the moment is dropped, and the oldest.
+    /// How many were dropped. With the lock held.
     /// </summary>
-    private int Trim()
+    private int Settle()
     {
-        var over = _waiting.Count - MaxHeld;
-        if (over <= 0) return 0;
-        var dropped = over;
-        for (var i = 0; i < _waiting.Count && over > 0;)
+        var now = Environment.TickCount64;
+        _settledAt = now;
+        // One on its way to the broker is the oldest, and stays as it is.
+        var going = _waiting.Where(h => h.Sending).ToList();
+        var held = _waiting.Where(h => !h.Sending).ToList();
+        var kept = Settling.Settle(held, now, 0, out var late);
+        for (var past = 0; kept.Count > MaxHeld && past < held.Count;)
         {
-            if (_waiting[i].Retain) { i++; continue; }
-            _waiting.RemoveAt(i);
-            over--;
+            // Some more than needed, or the next message needs it again.
+            past = Math.Max(past * 2, kept.Count - MaxHeld * 7 / 8);
+            kept = Settling.Settle(held, now, past, out late);
         }
-        if (over > 0) _waiting.RemoveRange(0, over);
+        if (late > 0)
+            _logger.LogDebug(
+                "Plugin {PluginId} does not send {Late} command results, events or answers it was holding: they were for the moment, and are over {Seconds} s old",
+                _pluginId, late, Settling.Moment.TotalSeconds);
+
+        var over = kept.Count - MaxHeld;
+        var dropped = Math.Max(over, 0);
+        if (over > 0)
+        {
+            kept.RemoveAll(i => i.Held.Kind == Settling.Kind.ForTheMoment && over-- > 0);
+            if (over > 0) kept.RemoveRange(0, over);
+        }
+        _waiting.Clear();
+        _waiting.AddRange(going);
+        foreach (var item in kept)
+        {
+            item.Held.Say(item.Payload);
+            item.Held.Sent = item.Sent;
+            item.Held.Made = item.Made;
+            item.Held.Seq = item.Seq;
+            _waiting.Add(item.Held);
+        }
         return dropped;
     }
 
@@ -225,7 +247,15 @@ internal sealed class Unsent
                     count = _waiting.Count;
                     goto lost;
                 }
+                var now = Environment.TickCount64;
+                if (sent == 0
+                    || (now - _waiting[0].Made > Settling.Moment.TotalMilliseconds && now - _settledAt > 1000))
+                {
+                    Settle();
+                    if (_waiting.Count == 0) continue;
+                }
                 next = _waiting[0];
+                next.Sending = true;
             }
             try
             {
@@ -236,6 +266,7 @@ internal sealed class Unsent
                 bool drop;
                 lock (_lock)
                 {
+                    next.Sending = false;
                     next.Sent++;
                     drop = next.Sent >= MaxSends;
                     if (drop) _waiting.Remove(next);

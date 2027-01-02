@@ -14,6 +14,7 @@
 // SIGTERM (how homeCore and a plugin runtime stop a plugin) and Ctrl-C run
 // StopAsync, which marks every device offline, and then exit the process.
 
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -191,6 +192,12 @@ public sealed class PluginClient : IAsyncDisposable
     internal TimeSpan DeviceChangeQuiet { get; set; } = TimeSpan.FromSeconds(2);
     internal TimeSpan DeviceChangeMaxWait { get; set; } = TimeSpan.FromSeconds(5);
 
+    // After a reconnect a heartbeat goes out this long after: the broker has
+    // said "offline" for the plugin (its Last Will). Not at once, as a broker
+    // that still held the old connection says it while it takes the new one.
+    // As the Rust SDK does.
+    internal TimeSpan ReconnectedBeat { get; set; } = TimeSpan.FromSeconds(1);
+
     // The heartbeat owed for a burst of device changes: its timer, and when
     // the burst began (Environment.TickCount64), or null when none is owed.
     private readonly object _deviceBeatLock = new();
@@ -213,6 +220,14 @@ public sealed class PluginClient : IAsyncDisposable
     // asked for again on every connect: the session is clean, so a reconnected
     // broker has forgotten them.
     private readonly HashSet<string> _stateDevices = new(StringComparer.Ordinal);
+    // Devices of its own whose commands it has asked for on this connection.
+    private readonly HashSet<string> _commandsAsked = new(StringComparer.Ordinal);
+    // Held from changing any of these, or the set of devices, until the
+    // subscription that follows is on its way: a topic dropped while a
+    // reconnect asks for everything again must not be asked for after all.
+    private readonly object _followLock = new();
+    // The same for the alerts held and their publishes.
+    private readonly object _alertsLock = new();
     private readonly Dictionary<string, StreamContext> _activeStreams = new();
     private readonly object _streamsLock = new();
 
@@ -234,7 +249,7 @@ public sealed class PluginClient : IAsyncDisposable
     private LogLevel _logForwardMinLevel = LogLevel.Information;
 
     /// <summary>This SDK's version, reported in every heartbeat.</summary>
-    public const string SdkVersion = "0.4.19";
+    public const string SdkVersion = "0.5.0";
 
     /// <summary>
     /// The wire protocol this SDK speaks, which is core's hc-types version.
@@ -450,6 +465,7 @@ public sealed class PluginClient : IAsyncDisposable
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _logger = logger ?? NullLogger.Instance;
+        Supervised.NoteParent();
         _deviceBeatTimer = new Timer(_ => DeviceBeatDue(), null, Timeout.Infinite, Timeout.Infinite);
         _devices = new DeviceTracker(_logger, OnDevicesChanged);
         _unsent = new Unsent(_options.PluginId, _logger);
@@ -519,7 +535,7 @@ public sealed class PluginClient : IAsyncDisposable
 
     private async Task ConnectOnceAsync(CancellationToken ct)
     {
-        Supervised.Watch(_options.PluginId, _logger);
+        Supervised.Watch(_options.PluginId, _logger, StopAsync);
         WatchStopSignals();
         var mqttOptions = BuildMqttOptions();
         await _mqtt.ConnectAsync(mqttOptions, ct);
@@ -529,6 +545,8 @@ public sealed class PluginClient : IAsyncDisposable
             "Plugin {PluginId} connected to homeCore's broker at {Host}:{Port}; subscribing to its topics and publishing its alerts",
             PluginId, _options.EffectiveBrokerHost, _options.EffectiveBrokerPort);
         await AfterConnectAsync(ct);
+        // Dropped again before _mqttOptions was set, when nothing reconnects.
+        if (!_mqtt.IsConnected && !_closing) StartReconnecting();
     }
 
     /// <summary>The options every connect uses, the first and each reconnect.</summary>
@@ -538,7 +556,10 @@ public sealed class PluginClient : IAsyncDisposable
             .WithTcpServer(_options.EffectiveBrokerHost, _options.EffectiveBrokerPort)
             .WithClientId(_options.PluginId)
             .WithCleanSession(true)
-            .WithKeepAlivePeriod(TimeSpan.FromSeconds(30))
+            // A dead connection is noticed within twice this. Longer than the
+            // 30 s something is news for, and a link that came back on the same
+            // connection would deliver a press from a minute ago.
+            .WithKeepAlivePeriod(TimeSpan.FromSeconds(15))
             // What the broker says for this plugin when its connection ends
             // without a goodbye: the same retained "offline" on its status
             // topic that StopAsync publishes. Without it, a plugin that was
@@ -602,35 +623,90 @@ public sealed class PluginClient : IAsyncDisposable
         // the same devices again — idempotent, but this covers lazy
         // registration. There is deliberately no `homecore/devices/+/cmd`
         // wildcard here: it delivered every other plugin's commands to this one.
-        var known = _devices.Snapshot().OrderBy(x => x, StringComparer.Ordinal).ToList();
-        foreach (var deviceId in known)
-            await SubscribeCommandsAsync(deviceId);
-
-        // And the other devices whose state this plugin follows.
+        // And the other devices whose state this plugin follows. Each is
+        // looked at as its turn comes, so what the plugin drops meanwhile
+        // stays dropped.
+        var asked = new List<Task>();
         List<string> followed;
-        lock (_stateDevices) followed = _stateDevices.Order(StringComparer.Ordinal).ToList();
-        foreach (var deviceId in followed)
+        lock (_followLock)
         {
-            await SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state"), ct);
-            await SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state/partial"), ct);
+            _commandsAsked.Clear();
+            followed = _stateDevices.Order(StringComparer.Ordinal).ToList();
         }
+        foreach (var deviceId in _devices.Snapshot().Order(StringComparer.Ordinal))
+            lock (_followLock)
+                if (_devices.Contains(deviceId))
+                    asked.Add(AskAgainAsync(AskForCommandsAsync(deviceId), $"the commands of {deviceId}"));
+        foreach (var deviceId in followed)
+            lock (_followLock)
+                if (_stateDevices.Contains(deviceId))
+                    asked.Add(AskAgainAsync(AskForStateAsync(deviceId), $"the state of {deviceId}"));
+        await Task.WhenAll(asked);
 
         // Say the alerts again: a restarted core's broker has forgotten them.
         await RepublishAlertsAsync();
 
         if (_mgmt is not null)
         {
-            await SubscribeTopicAsync($"homecore/plugins/{PluginId}/manage/cmd", ct);
+            await AskAgainAsync(
+                SubscribeTopicAsync($"homecore/plugins/{PluginId}/manage/cmd", ct), "homeCore's management commands");
             await PublishCapabilitiesAsync();
         }
 
-        if (OnConnected is not null)
-            await OnConnected.Invoke();
+        if (OnConnected is { } hooks)
+            foreach (var hook in hooks.GetInvocationList().Cast<Func<Task>>())
+                await hook();
 
         // The set of devices changed while there was no connection: say the
         // new count now rather than at the next regular heartbeat.
         if (_deviceBeatOwed) await SendDeviceBeatAsync();
+
+        // After all the rest: what was logged while it was away.
+        await SendHeldLinesAsync();
     }
+
+    /// <summary>
+    /// One of the subscriptions of a new connection. One that fails is said
+    /// and does not stop the rest, unless the connection is gone again.
+    /// </summary>
+    private async Task AskAgainAsync(Task asking, string what)
+    {
+        try { await asking; }
+        catch (Exception ex) when (_mqtt.IsConnected)
+        {
+            _logger.LogError(
+                "Plugin {PluginId} could not subscribe to {What} after connecting: {Error}. None of it reaches the plugin until the next reconnect",
+                PluginId, what, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Subscribe to a device's commands, once per connection: a plugin that
+    /// registers its devices on every connect asked for each twice. Called
+    /// with <c>_followLock</c> held.
+    /// </summary>
+    private async Task AskForCommandsAsync(string deviceId)
+    {
+        if (!_mqtt.IsConnected || !_commandsAsked.Add(deviceId)) return;
+        var topic = DeviceIds.DeviceTopic(deviceId, "cmd");
+        var granted = false;
+        try
+        {
+            await SubscribeTopicAsync(topic);
+            granted = !_subscriptions.Refused.Contains(topic);
+        }
+        finally
+        {
+            // Or asking once more would do nothing.
+            if (!granted)
+                lock (_followLock) _commandsAsked.Remove(deviceId);
+        }
+    }
+
+    /// <summary>Subscribe to a device's state, whole and partial.</summary>
+    private Task AskForStateAsync(string deviceId) => Task.WhenAll(
+        SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state")),
+        SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "state/partial")));
 
     // ── State Publishing ──────────────────────────────────────────────────
 
@@ -652,6 +728,7 @@ public sealed class PluginClient : IAsyncDisposable
     public Task PublishStateAsync(string deviceId, object state, JsonObject? change = null)
     {
         var payload = WithChangeMetadata(state, change);
+        SayIfBroughtOnline(deviceId);
         return PublishAsync(DeviceIds.DeviceTopic(deviceId, "state"), payload, retain: true);
     }
 
@@ -663,35 +740,78 @@ public sealed class PluginClient : IAsyncDisposable
     public Task PublishStatePartialAsync(string deviceId, object patch, JsonObject? change = null)
     {
         var payload = WithChangeMetadata(patch, change);
+        SayIfBroughtOnline(deviceId);
         return PublishAsync(DeviceIds.DeviceTopic(deviceId, "state/partial"), payload, retain: false);
     }
 
-    /// <summary>Publish full device state caused by an inbound command.</summary>
+    /// <summary>
+    /// Publish full device state caused by an inbound command. homeCore takes it
+    /// as proof that the command was done, unless the state says otherwise: see
+    /// <see cref="PublishStatePartialForCommandAsync"/>.
+    /// </summary>
     public Task PublishStateForCommandAsync(
         string deviceId, object state, JsonElement commandPayload, string? fallbackSource = null)
     {
-        var change = ChangeFromCommand(commandPayload, fallbackSource);
+        var (change, _) = ChangeReported(deviceId, commandPayload, state, fallbackSource);
         return PublishStateAsync(deviceId, state, change);
     }
 
-    /// <summary>Publish partial device state caused by an inbound command.</summary>
+    /// <summary>
+    /// Publish partial device state caused by an inbound command: this is what
+    /// came of it.
+    /// </summary>
+    /// <remarks>
+    /// It carries the command's id, which homeCore takes as proof that the
+    /// command was done. So don't credit a command with everything the device
+    /// reports in the seconds after it: a lock told to lock that reported
+    /// <c>jammed</c>, or only its battery, counted as locked. The id is left
+    /// out when the patch contradicts an attribute the command sets, or has
+    /// none of them; who asked is said all the same. For an action
+    /// (<c>{"action": …}</c>) that can't be told, and the plugin is believed:
+    /// use <see cref="AskedByCommand"/> when the change doesn't show the action
+    /// was done. A command done that shows in other attributes than it named
+    /// needs its result: <see cref="PublishCommandResultAsync"/>.
+    /// </remarks>
     public Task PublishStatePartialForCommandAsync(
         string deviceId, object patch, JsonElement commandPayload, string? fallbackSource = null)
     {
-        var change = ChangeFromCommand(commandPayload, fallbackSource);
-        // Carries the command's id, so homeCore confirms that command.
-        var payload = WithCommandId(WithChangeMetadata(patch, change), commandPayload);
+        var (change, done) = ChangeReported(deviceId, commandPayload, patch, fallbackSource);
+        var payload = WithChangeMetadata(patch, change);
+        if (done) payload = WithCommandId(payload, commandPayload);
+        SayIfBroughtOnline(deviceId);
         return PublishAsync(DeviceIds.DeviceTopic(deviceId, "state/partial"), payload, retain: false);
     }
 
     // ── Availability ──────────────────────────────────────────────────────
 
     /// <summary>Publish device availability (retained).</summary>
-    public Task PublishAvailabilityAsync(string deviceId, bool online) =>
-        PublishRawAsync(
-            DeviceIds.DeviceTopic(deviceId, "availability"),
-            online ? "online" : "offline",
-            retain: true);
+    /// <remarks>
+    /// homeCore takes any state published for a device as a sign of life, and
+    /// shows the device online from then on. So a device that is to read offline
+    /// with new values gets its state first and its offline after it.
+    /// </remarks>
+    public Task PublishAvailabilityAsync(string deviceId, bool online)
+    {
+        var topic = DeviceIds.DeviceTopic(deviceId, "availability");
+        if (online) _saidOffline.TryRemove(deviceId, out _);
+        else _saidOffline[deviceId] = true;
+        return PublishRawAsync(topic, online ? "online" : "offline", retain: true);
+    }
+
+    /// <summary>Devices last said to be offline.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _saidOffline = new();
+
+    /// <summary>
+    /// A state is published for a device this plugin last called offline. Said
+    /// once for each time it went offline.
+    /// </summary>
+    private void SayIfBroughtOnline(string deviceId)
+    {
+        if (_saidOffline.TryRemove(deviceId, out _))
+            _logger.LogDebug(
+                "Plugin {PluginId} publishes a state for {DeviceId}, which it last said is offline: homeCore shows it online from here on, though the broker still keeps its offline. Publish its availability after the state, whichever it is",
+                PluginId, deviceId);
+    }
 
     // ── Command Results ───────────────────────────────────────────────────
 
@@ -828,19 +948,34 @@ public sealed class PluginClient : IAsyncDisposable
     private async Task PublishAlertsAsync(string topic, IEnumerable<PluginAlert> alerts)
     {
         var payload = AlertWire.Serialize(alerts);
-        _alerts.Hold(topic, payload);
-        if (PublishSink is null && !_mqtt.IsConnected) return; // said on connect
-        await PublishRawAsync(topic, payload, retain: true);
+        Task sending;
+        lock (_alertsLock)
+        {
+            _alerts.Hold(topic, payload);
+            if (PublishSink is null && !_mqtt.IsConnected) return; // said on connect
+            sending = PublishRawAsync(topic, payload, retain: true);
+        }
+        await sending;
         _alerts.Delivered(topic, payload);
     }
 
     private async Task RepublishAlertsAsync()
     {
-        foreach (var (topic, payload) in _alerts.Snapshot())
+        foreach (var (topic, _) in _alerts.Snapshot())
         {
             try
             {
-                await PublishRawAsync(topic, payload, retain: true);
+                string payload;
+                Task sending;
+                // Looked at as its turn comes: an alert cleared since the
+                // list was read was said again after its clearing.
+                lock (_alertsLock)
+                {
+                    if (_alerts.Held(topic) is not { } held) continue;
+                    payload = held;
+                    sending = PublishRawAsync(topic, payload, retain: true);
+                }
+                await sending;
                 _alerts.Delivered(topic, payload);
             }
             catch (Exception ex)
@@ -960,18 +1095,24 @@ public sealed class PluginClient : IAsyncDisposable
     public Task SubscribeCommandsAsync(string deviceId)
     {
         DeviceIds.Require(deviceId);
-        _devices.Add(deviceId);
-        if (!_mqtt.IsConnected) return Task.CompletedTask;
-        return SubscribeTopicAsync(DeviceIds.DeviceTopic(deviceId, "cmd"));
+        lock (_followLock)
+        {
+            _devices.Add(deviceId);
+            return AskForCommandsAsync(deviceId);
+        }
     }
 
     /// <summary>Stop receiving commands for one device.</summary>
     public Task UnsubscribeCommandsAsync(string deviceId)
     {
-        _devices.Remove(deviceId);
-        return _mqtt.IsConnected
-            ? _mqtt.UnsubscribeAsync(DeviceIds.DeviceTopic(deviceId, "cmd"))
-            : Task.CompletedTask;
+        lock (_followLock)
+        {
+            _devices.Remove(deviceId);
+            _commandsAsked.Remove(deviceId);
+            return _mqtt.IsConnected
+                ? _mqtt.UnsubscribeAsync(DeviceIds.DeviceTopic(deviceId, "cmd"))
+                : Task.CompletedTask;
+        }
     }
 
     /// <summary>
@@ -1027,6 +1168,7 @@ public sealed class PluginClient : IAsyncDisposable
         var unknown = liveSet.Except(known).OrderBy(x => x, StringComparer.Ordinal).ToList();
 
         var unregistered = new List<string>(stale.Count);
+        var failed = new List<string>();
         foreach (var deviceId in stale)
         {
             try
@@ -1040,6 +1182,7 @@ public sealed class PluginClient : IAsyncDisposable
             catch (Exception ex)
             {
                 // One failure must not stop the rest.
+                failed.Add(deviceId);
                 _logger.LogWarning(
                     "Plugin {PluginId} could not remove device {DeviceId} from homeCore, though its system no longer reports it: {Error}. It stays in the plugin's list and is tried again at the next check",
                     PluginId, deviceId, ex.Message);
@@ -1057,6 +1200,7 @@ public sealed class PluginClient : IAsyncDisposable
         {
             StaleUnregistered = unregistered,
             UnknownInLive = unknown,
+            Failed = failed,
         };
     }
 
@@ -1078,14 +1222,17 @@ public sealed class PluginClient : IAsyncDisposable
     /// </exception>
     public async Task SubscribeStateAsync(string deviceId)
     {
-        var topic = DeviceIds.DeviceTopic(deviceId, "state");
-        var partial = DeviceIds.DeviceTopic(deviceId, "state/partial");
-        lock (_stateDevices) _stateDevices.Add(deviceId);
-        // Kept until UnsubscribeStateAsync and asked for again on every
-        // connect, so it can be called before ConnectAsync too.
-        if (!_mqtt.IsConnected) return;
-        await SubscribeTopicAsync(topic);
-        await SubscribeTopicAsync(partial);
+        DeviceIds.Require(deviceId);
+        Task asking;
+        lock (_followLock)
+        {
+            _stateDevices.Add(deviceId);
+            // Kept until UnsubscribeStateAsync and asked for again on every
+            // connect, so it can be called before ConnectAsync too.
+            if (!_mqtt.IsConnected) return;
+            asking = AskForStateAsync(deviceId);
+        }
+        await asking;
     }
 
     /// <summary>Stop receiving state for a device.</summary>
@@ -1093,10 +1240,14 @@ public sealed class PluginClient : IAsyncDisposable
     {
         var topic = DeviceIds.DeviceTopic(deviceId, "state");
         var partial = DeviceIds.DeviceTopic(deviceId, "state/partial");
-        lock (_stateDevices) _stateDevices.Remove(deviceId);
-        if (!_mqtt.IsConnected) return;
-        await _mqtt.UnsubscribeAsync(topic);
-        await _mqtt.UnsubscribeAsync(partial);
+        Task dropping;
+        lock (_followLock)
+        {
+            _stateDevices.Remove(deviceId);
+            if (!_mqtt.IsConnected) return;
+            dropping = Task.WhenAll(_mqtt.UnsubscribeAsync(topic), _mqtt.UnsubscribeAsync(partial));
+        }
+        await dropping;
     }
 
     /// <summary>
@@ -1113,6 +1264,16 @@ public sealed class PluginClient : IAsyncDisposable
     /// <summary>Unregister a device: clear retained topics and publish unregister message.</summary>
     public async Task UnregisterDeviceAsync(string deviceId)
     {
+        var alerts = DeviceIds.DeviceTopic(deviceId, "alerts");
+        Task clearing;
+        lock (_alertsLock)
+        {
+            // Or they would be said again at every connect, of a device that
+            // is gone.
+            _alerts.Forget(alerts);
+            clearing = ClearRetainedAsync(alerts);
+        }
+        await clearing;
         await ClearRetainedAsync(DeviceIds.DeviceTopic(deviceId, "state"));
         await ClearRetainedAsync(DeviceIds.DeviceTopic(deviceId, "availability"));
         await ClearRetainedAsync(DeviceIds.DeviceTopic(deviceId, "schema"));
@@ -1193,7 +1354,9 @@ public sealed class PluginClient : IAsyncDisposable
     // ── Event Loop ────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Block until cancellation. The MQTT client handles messages via events.
+    /// Block until the plugin is stopped, or until <paramref name="ct"/> is
+    /// cancelled, which stops it as <see cref="StopAsync"/> does. The MQTT
+    /// client handles messages via events.
     /// </summary>
     public async Task RunAsync(CancellationToken ct = default)
     {
@@ -1207,6 +1370,9 @@ public sealed class PluginClient : IAsyncDisposable
         {
             _logger.LogInformation(
                 "Plugin {PluginId} shutting down: the cancellation token given to RunAsync was cancelled", PluginId);
+            // OnStop included: it used to return here, and the program ended
+            // with nothing left safe and every device reading online.
+            await Task.WhenAny(StopAsync(), Task.Delay(StopDeadline));
         }
     }
 
@@ -1261,17 +1427,57 @@ public sealed class PluginClient : IAsyncDisposable
             }
         }
         _heartbeatCts?.Cancel();
-        var ids = _devices.Snapshot().OrderBy(x => x, StringComparer.Ordinal).ToList();
-        foreach (var deviceId in ids)
-            await Quietly(PublishAvailabilityAsync(deviceId, false), $"marking device {deviceId} offline");
-        await Quietly(PublishPluginStatusAsync("offline"), "reporting the plugin offline");
-        _logger.LogInformation(
-            "Plugin {PluginId} stopping as asked: its {Count} devices and the plugin itself are marked offline in homeCore before it disconnects",
-            PluginId, ids.Count);
+        if (PublishSink is null && !_mqtt.IsConnected)
+            _logger.LogInformation(
+                "Plugin {PluginId} stopping as asked. It has no connection to homeCore's broker, which has said the plugin is offline already",
+                PluginId);
+        else
+            await SayGoodbyeAsync();
         if (_mqtt.IsConnected)
-            await Quietly(_mqtt.DisconnectAsync(), "disconnecting from the broker");
+            await WithinAsync(
+                Quietly(_mqtt.DisconnectAsync(), "disconnecting from the broker"),
+                DisconnectLimit, "disconnect");
         ReleaseId();
         _stopped.TrySetResult();
+    }
+
+    /// <summary>
+    /// Every device offline, then the plugin. All sent at once and waited for
+    /// together: one after the other's acknowledgement, over a network, the
+    /// devices of a large plugin were not all marked when its time to stop was
+    /// up.
+    /// </summary>
+    private async Task SayGoodbyeAsync()
+    {
+        var ids = _devices.Snapshot().OrderBy(x => x, StringComparer.Ordinal).ToList();
+        var said = ids
+            .Select(id => Quietly(PublishAvailabilityAsync(id, false), $"marking device {id} offline"))
+            .ToList();
+        said.Add(Quietly(PublishPluginStatusAsync("offline"), "reporting the plugin offline"));
+        if (await WithinAsync(Task.WhenAll(said), GoodbyeLimit, "have its goodbye acknowledged"))
+            _logger.LogInformation(
+                "Plugin {PluginId} stopping as asked: its {Count} devices and the plugin itself are marked offline in homeCore before it disconnects",
+                PluginId, ids.Count);
+    }
+
+    /// <summary>How long the stop waits for the broker to acknowledge the goodbye, as in the Node.js SDK.</summary>
+    private static readonly TimeSpan GoodbyeLimit = TimeSpan.FromMilliseconds(700);
+
+    /// <summary>How long the stop waits for the DISCONNECT to go.</summary>
+    private static readonly TimeSpan DisconnectLimit = TimeSpan.FromMilliseconds(300);
+
+    /// <summary>
+    /// Wait for a step of the stop, which never throws, no longer than
+    /// <paramref name="limit"/>: a broker that has stopped answering must not
+    /// hold it up. Whether it was done in time.
+    /// </summary>
+    private async Task<bool> WithinAsync(Task step, TimeSpan limit, string what)
+    {
+        if (await Task.WhenAny(step, Task.Delay(limit)) == step) return true;
+        _logger.LogWarning(
+            "Plugin {PluginId} could not {What} within {Limit} ms: the broker is not answering. It stops without waiting for it",
+            PluginId, what, limit.TotalMilliseconds);
+        return false;
     }
 
     private async Task Quietly(Task task, string what)
@@ -1436,6 +1642,9 @@ public sealed class PluginClient : IAsyncDisposable
                 "Plugin {PluginId} reconnected, but subscribing to its topics again or republishing failed: {Error}. Some commands or settings may not reach it until the next reconnect",
                 PluginId, ex.Message);
         }
+        // Also when a hook of the plugin's threw.
+        await SendHeldLinesAsync();
+        _ = BeatAgainSoonAsync();
         // Dropped again before the flag was cleared, when no disconnect
         // started a loop of its own.
         if (!_mqtt.IsConnected && !_closing)
@@ -1459,31 +1668,18 @@ public sealed class PluginClient : IAsyncDisposable
                     // broker that hands us a topic we did not ask for must not
                     // turn into this plugin acting on another plugin's device.
                     if (!_devices.Contains(deviceId)) return;
-
-                    JsonElement payload;
-                    try
-                    {
-                        var bytes = e.ApplicationMessage.PayloadSegment;
-                        payload = JsonDocument.Parse(bytes).RootElement;
-                    }
-                    catch
-                    {
-                        var raw = Encoding.UTF8.GetString(e.ApplicationMessage.PayloadSegment);
-                        payload = JsonDocument.Parse($"{{\"raw\":\"{Escape(raw)}\"}}").RootElement;
-                    }
-
-                    await DispatchCommandAsync(deviceId, payload);
+                    await TakeCommandAsync(deviceId, e.ApplicationMessage);
                     return;
 
                 // A device owned by someone else, for cross-device consumers.
                 case "state" when OnStateWithRetain is not null || OnState is not null:
+                    if (StateOf(deviceId, e.ApplicationMessage, "OnState") is not { } state) return;
                     try
                     {
-                        var state = JsonDocument.Parse(e.ApplicationMessage.PayloadSegment).RootElement;
-                        if (OnStateWithRetain is { } withRetain)
-                            await withRetain(deviceId, state, e.ApplicationMessage.Retain);
-                        else if (OnState is { } plain)
-                            await plain(deviceId, state);
+                        await TimedAsync("states", () => $"a message on {topic}", () =>
+                            OnStateWithRetain is { } withRetain
+                                ? withRetain(deviceId, state, e.ApplicationMessage.Retain)
+                                : OnState?.Invoke(deviceId, state) ?? Task.CompletedTask);
                     }
                     catch (Exception ex)
                     {
@@ -1494,11 +1690,12 @@ public sealed class PluginClient : IAsyncDisposable
                     return;
 
                 case "state/partial" when OnStatePartial is not null:
+                    if (StateOf(deviceId, e.ApplicationMessage, "OnStatePartial") is not { } patch) return;
                     try
                     {
-                        var patch = JsonDocument.Parse(e.ApplicationMessage.PayloadSegment).RootElement;
-                        if (patch.ValueKind == JsonValueKind.Object)
-                            await OnStatePartial(deviceId, patch);
+                        if (patch.ValueKind == JsonValueKind.Object && OnStatePartial is { } partial)
+                            await TimedAsync(
+                                "states", () => $"a message on {topic}", () => partial(deviceId, patch));
                     }
                     catch (Exception ex)
                     {
@@ -1533,40 +1730,223 @@ public sealed class PluginClient : IAsyncDisposable
             && parts[3] == "manage"
             && parts[4] == "cmd")
         {
+            JsonElement cmd;
             try
             {
-                var bytes = e.ApplicationMessage.PayloadSegment;
-                var cmd = JsonDocument.Parse(bytes).RootElement;
-                var response = await HandleManagementCommandAsync(cmd);
-                var responseTopic = $"homecore/plugins/{PluginId}/manage/response";
-                await PublishRawAsync(
-                    responseTopic,
-                    ManagementResponseThatFits(responseTopic, response),
-                    retain: false);
+                cmd = JsonDocument.Parse(e.ApplicationMessage.PayloadSegment).RootElement;
+                if (cmd.ValueKind != JsonValueKind.Object) throw new JsonException("it is not an object");
             }
-            catch (Exception ex)
+            catch (JsonException ex)
             {
-                _logger.LogWarning(ex,
-                    "Plugin {PluginId} could not handle a management command on {Topic} or send its answer: {Error}. homeCore's request gets no answer and times out",
+                _logger.LogWarning(
+                    "Plugin {PluginId} did not answer a management command on {Topic}: the payload is not a JSON object ({Error}). Whoever sent it gets no answer, so its request times out",
                     PluginId, topic, ex.Message);
+                return;
             }
+            var action = cmd.TryGetProperty("action", out var a) && a.ValueKind == JsonValueKind.String
+                ? a.GetString()! : "";
+            if (AnsweredAtOnce.Contains(action))
+            {
+                await AnswerAsync(cmd, topic);
+                return;
+            }
+            // The plugin's own work, on a task of its own: an action that
+            // takes a minute (a firmware install) kept every later command
+            // waiting, and the `cancel` for it. The message's bytes are not
+            // ours once this returns.
+            var own = cmd.Clone();
+            _ = Task.Run(() => AnswerAsync(own, topic));
+        }
+    }
+
+    /// <summary>
+    /// The management commands the SDK answers itself, in the order they
+    /// arrive: a later grant of REST API access must not be handled before an
+    /// earlier one.
+    /// </summary>
+    private static readonly HashSet<string> AnsweredAtOnce = new(StringComparer.Ordinal)
+    {
+        "ping", "ui_file", "get_config", "api_access", "set_log_level", "cancel", "respond",
+    };
+
+    /// <summary>Handle a management command and send its answer. Never throws.</summary>
+    private async Task AnswerAsync(JsonElement cmd, string topic)
+    {
+        try
+        {
+            var response = await HandleManagementCommandAsync(cmd);
+            var responseTopic = $"homecore/plugins/{PluginId}/manage/response";
+            await PublishRawAsync(
+                responseTopic,
+                ManagementResponseThatFits(responseTopic, response),
+                retain: false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Plugin {PluginId} could not handle a management command on {Topic} or send its answer: {Error}. homeCore's request gets no answer and times out",
+                PluginId, topic, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// A command for one of this plugin's devices: hand it to
+    /// <see cref="OnCommand"/>, or say why not. The same rules and words as
+    /// the Rust SDK's.
+    /// </summary>
+    private async Task TakeCommandAsync(string deviceId, MqttApplicationMessage message)
+    {
+        // A command is for now: homeCore never keeps one. But a rule's MQTT
+        // step, or any other client, can publish one retained, and it was then
+        // run again at every reconnect and every start of the plugin. The
+        // broker marks only that replay as retained, never a command as it is
+        // sent, so nothing live is dropped.
+        if (message.Retain)
+        {
+            _logger.LogWarning(
+                "Not running the command on {Topic}: it is a retained message, kept by the broker and sent again because this plugin subscribed, not a command sent now. Whoever published it retained should clear the topic (an empty retained message) and send commands unretained",
+                message.Topic);
+            return;
+        }
+        JsonElement command;
+        try
+        {
+            command = JsonDocument.Parse(message.PayloadSegment).RootElement;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(
+                "Ignoring a command on {Topic}: the payload is not JSON ({Error}). The device was not told anything; whoever sent it must send a JSON object",
+                message.Topic, ex.Message);
+            return;
+        }
+        if (_closing)
+        {
+            // What OnStop left safe stays so, and whoever sent the command
+            // hears that it was not taken.
+            _logger.LogWarning(
+                "Plugin {PluginId} did not take a command for device {DeviceId}: it is stopping. homeCore is told the command failed; send it again once the plugin is running",
+                PluginId, deviceId);
+            await RefuseCommandAsync(
+                deviceId, command, "stopping", "The plugin is stopping and did not take this command");
+            return;
+        }
+        await DispatchCommandAsync(deviceId, command);
+    }
+
+    /// <summary>A handler that holds up the message loop for longer than this is said.</summary>
+    internal TimeSpan SlowHandler { get; set; } = TimeSpan.FromSeconds(1);
+
+    // The kinds of handler whose holding up the message loop has been said.
+    private readonly HashSet<string> _slowSaid = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Call one of the plugin's own handlers, which the message loop waits
+    /// for. One that takes too long is said, once for each
+    /// <paramref name="kind"/>; <paramref name="what"/> names the message, and
+    /// is asked only then.
+    /// </summary>
+    private async Task TimedAsync(string kind, Func<string> what, Func<Task> handler)
+    {
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+            await handler();
+        }
+        finally
+        {
+            var took = Stopwatch.GetElapsedTime(started);
+            bool say;
+            lock (_slowSaid) say = took > SlowHandler && _slowSaid.Add(kind);
+            if (say)
+                _logger.LogWarning(
+                    "Plugin {PluginId}'s handler for {Kind} took {Seconds:0.0} s over {What}. The plugin hears one message at a time, so every later command waited meanwhile. The plugin should hand such work to a task of its own. Said once for each handler until the plugin restarts",
+                    PluginId, kind, took.TotalSeconds, what());
+        }
+    }
+
+    /// <summary>
+    /// A command as the log names it: its device, and its action or the
+    /// attributes it sets. Not their values, which can be a lock's code.
+    /// </summary>
+    private static string CommandName(string deviceId, JsonElement command)
+    {
+        var fields = CommandFields(command);
+        var asks = fields.TryGetValue("action", out var action) && action.ValueKind == JsonValueKind.String
+            ? $"action {action.GetString()}"
+            : string.Join(", ", fields.Keys);
+        return $"a command to device {deviceId} ({asks})";
+    }
+
+    /// <summary>
+    /// Answer a command the plugin did not carry out. A failure to answer is
+    /// logged: the message loop must go on.
+    /// </summary>
+    private async Task RefuseCommandAsync(
+        string deviceId, JsonElement command, string code, string message)
+    {
+        try
+        {
+            await PublishCommandResultAsync(deviceId, false, code, message, CommandId(command));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                "Plugin {PluginId} could not tell homeCore that a command to device {DeviceId} failed ({Code}): {Error}. homeCore finds out when its wait for an answer runs out",
+                PluginId, deviceId, code, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// The state in a message on another device's state topic; null when there
+    /// is none to hand on.
+    /// </summary>
+    private JsonElement? StateOf(string deviceId, MqttApplicationMessage message, string hook)
+    {
+        if (message.PayloadSegment.Count == 0)
+        {
+            _logger.LogDebug("State cleared on {Topic}: the device is gone", message.Topic);
+            return null;
+        }
+        try
+        {
+            return JsonDocument.Parse(message.PayloadSegment).RootElement;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogWarning(
+                "Plugin {PluginId} ignored a state message for device {DeviceId} on {Topic}: the payload is not JSON ({Error}). The plugin's {Hook} is not told of it",
+                PluginId, deviceId, message.Topic, ex.Message, hook);
+            return null;
         }
     }
 
     /// <summary>
     /// Hand a command to <see cref="OnCommand"/>. A handler that throws is
-    /// logged and the command counted as dropped.
+    /// logged, and the command counted as dropped and answered as failed, so
+    /// the rule or person that sent it hears now.
     /// </summary>
     internal async Task DispatchCommandAsync(string deviceId, JsonElement payload)
     {
-        if (OnCommand is null) return;
-        try { await OnCommand.Invoke(deviceId, payload); }
+        if (OnCommand is not { } handlers) return;
+        try
+        {
+            // One at a time: invoked together, only the last one's task is
+            // returned, and what the others throw later goes unheard.
+            await TimedAsync("commands", () => CommandName(deviceId, payload), async () =>
+            {
+                foreach (var handler in handlers.GetInvocationList().Cast<CommandHandler>())
+                    await handler(deviceId, payload);
+            });
+        }
         catch (Exception ex)
         {
             var total = DroppedCommand();
             _logger.LogWarning(ex,
-                "Plugin {PluginId}'s OnCommand handler failed on a command for device {DeviceId}: {Error}. The command was dropped ({Total} dropped so far); the plugin carries on with the next one",
+                "Plugin {PluginId}'s OnCommand handler failed on a command for device {DeviceId}: {Error}. The command was dropped ({Total} dropped so far) and homeCore is told it failed; the plugin carries on with the next one",
                 PluginId, deviceId, ex.Message, total);
+            await RefuseCommandAsync(
+                deviceId, payload, "internal", "The plugin failed while handling this command");
         }
     }
 
@@ -1685,7 +2065,9 @@ public sealed class PluginClient : IAsyncDisposable
                 // Applies to forwarding immediately. It cannot reach into the
                 // host's own ILoggerFactory, so a plugin that also logs to
                 // stdout keeps whatever level it was configured with there.
-                _logForwardMinLevel = LogForwarding.ParseLevel(level);
+                if (LogForwarding.Named(level) is not { } named)
+                    return ErrorResponse(requestId, $"unknown level: {level}");
+                _logForwardMinLevel = named;
                 _logger.LogInformation(
                     "Plugin {PluginId} now forwards log lines to homeCore from level {Level}, as homeCore asked; its own log outputs keep their level",
                     PluginId, level);
@@ -1902,11 +2284,14 @@ public sealed class PluginClient : IAsyncDisposable
         if (string.IsNullOrEmpty(requestId))
             return ErrorResponse("", "streaming action requires request_id");
 
-        if (declared.Concurrency == Concurrency.Single)
+        var ctx = new StreamContext(this, requestId, declared.Id, caller);
+        // One look and one entry: two requests at once must not both find it
+        // free.
+        lock (_streamsLock)
         {
-            string? busy = null;
-            lock (_streamsLock)
-                busy = _activeStreams.FirstOrDefault(kv => kv.Value.ActionId == declared.Id).Key;
+            var busy = declared.Concurrency == Concurrency.Single
+                ? _activeStreams.FirstOrDefault(kv => kv.Value.ActionId == declared.Id).Key
+                : null;
             if (busy is not null)
                 return new JsonObject
                 {
@@ -1914,10 +2299,8 @@ public sealed class PluginClient : IAsyncDisposable
                     ["status"] = "busy",
                     ["active_request_id"] = busy,
                 };
+            _activeStreams[requestId] = ctx;
         }
-
-        var ctx = new StreamContext(this, requestId, declared.Id, caller);
-        lock (_streamsLock) _activeStreams[requestId] = ctx;
 
         // Runs on its own task, so a slow action never stalls the message loop.
         // Whatever happens, exactly one terminal stage must land and the
@@ -2066,6 +2449,24 @@ public sealed class PluginClient : IAsyncDisposable
             _deviceBeatOwed = true;
             _logger.LogWarning(
                 "Plugin {PluginId} could not send the heartbeat that follows a change to its devices: {Error}. homeCore keeps the old device count until the next regular heartbeat or the next connection, whichever comes first",
+                PluginId, ex.Message);
+        }
+    }
+
+    /// <summary>Say the plugin is back; see <see cref="ReconnectedBeat"/>.</summary>
+    private async Task BeatAgainSoonAsync()
+    {
+        try
+        {
+            await Task.Delay(ReconnectedBeat);
+            // Gone again: the next connection sends its own.
+            if (_mqtt.IsConnected) await PublishHeartbeatAsync();
+        }
+        catch (Exception ex)
+        {
+            // Nothing awaits this task.
+            _logger.LogDebug(
+                "Plugin {PluginId} could not send the heartbeat that says it is back: {Error}. The next connection or the next regular heartbeat says so",
                 PluginId, ex.Message);
         }
     }
@@ -2333,7 +2734,6 @@ public sealed class PluginClient : IAsyncDisposable
     {
         if (!_logForwardEnabled) return;
         if (LogForwarding.ParseLevel(level) < _logForwardMinLevel) return;
-        if (!_mqtt.IsConnected) return;
 
         var line = new JsonObject
         {
@@ -2346,12 +2746,33 @@ public sealed class PluginClient : IAsyncDisposable
         // send an empty object.
         if (fields is not null) line["fields"] = fields;
 
+        byte[] bytes;
+        try { bytes = LogLineThatFits($"homecore/plugins/{PluginId}/logs", line); }
+        catch { return; } // Never let logging take down the caller.
+        await SendLogLineAsync(bytes);
+    }
+
+    /// <summary>Log lines made while there is no connection.</summary>
+    private readonly HeldLines _heldLines = new();
+
+    /// <summary>Send what was logged while there was no connection.</summary>
+    private async Task SendHeldLinesAsync()
+    {
+        foreach (var line in _heldLines.Take(Environment.TickCount64)) await SendLogLineAsync(line);
+    }
+
+    private async Task SendLogLineAsync(byte[] line)
+    {
+        if (!_mqtt.IsConnected)
+        {
+            _heldLines.Add(line, Environment.TickCount64);
+            return;
+        }
         try
         {
-            var topic = $"homecore/plugins/{PluginId}/logs";
             var msg = new MqttApplicationMessageBuilder()
-                .WithTopic(topic)
-                .WithPayload(LogLineThatFits(topic, line))
+                .WithTopic($"homecore/plugins/{PluginId}/logs")
+                .WithPayload(line)
                 .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtMostOnce)
                 .WithRetainFlag(false)
                 .Build();
@@ -2508,6 +2929,15 @@ public sealed class PluginClient : IAsyncDisposable
                 FlushUnsent();
                 return;
             }
+            // The broker has stopped taking anything. Whoever is waiting for
+            // it sends this after what it waits for.
+            if (Volatile.Read(ref _stalled) > 0)
+            {
+                _unsent.Add(held);
+                // It may have sent what it found, and gone, just before.
+                if (Volatile.Read(ref _stalled) == 0) FlushUnsent();
+                return;
+            }
             // Something older is still waiting: behind it, not ahead.
             if (_unsent.AddIfHolding(held))
             {
@@ -2515,9 +2945,16 @@ public sealed class PluginClient : IAsyncDisposable
                 return;
             }
         }
+        var sending = SendAsync(held);
+        if (hold && HoldsUnsent && await Task.WhenAny(sending, Task.Delay(Stalled)) != sending)
+        {
+            Interlocked.Increment(ref _stalled);
+            _ = SeeItSentAsync(sending, held);
+            return;
+        }
         try
         {
-            await SendAsync(held);
+            await sending;
         }
         catch (Exception) when (hold && HoldsUnsent && !_mqtt.IsConnected)
         {
@@ -2527,6 +2964,38 @@ public sealed class PluginClient : IAsyncDisposable
             _unsent.Add(held);
             FlushUnsent();
         }
+    }
+
+    /// <summary>
+    /// How long a publish waits for the broker to acknowledge it before the
+    /// plugin goes on without: a connection can be dead for a minute before
+    /// anyone can tell, and a plugin that publishes in the loop that also
+    /// runs its heater must not wait for that.
+    /// </summary>
+    private static readonly TimeSpan Stalled = TimeSpan.FromSeconds(1);
+
+    /// <summary>Publishes the broker has not acknowledged for that long.</summary>
+    private int _stalled;
+
+    private async Task SeeItSentAsync(Task sending, Unsent.Held held)
+    {
+        _logger.LogDebug(
+            "The broker has not acknowledged plugin {PluginId}'s message on {Topic} for {Seconds} s. The plugin goes on; what it publishes meanwhile is held, and sent after it",
+            PluginId, held.Topic, Stalled.TotalSeconds);
+        try
+        {
+            await sending;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                "Plugin {PluginId}'s message on {Topic} was not acknowledged ({Error}); it is sent again",
+                PluginId, held.Topic, ex.Message);
+            held.Sent = 1;
+            if (HoldsUnsent) _unsent.Add(held);
+        }
+        Interlocked.Decrement(ref _stalled);
+        FlushUnsent();
     }
 
     private Task ClearRetainedAsync(string topic) =>
@@ -2595,6 +3064,70 @@ public sealed class PluginClient : IAsyncDisposable
         return fields;
     }
 
+    /// <summary>
+    /// <paramref name="change"/> (from <see cref="ChangeFromCommand"/>) saying
+    /// who asked, without the command's ids: for a change that follows from a
+    /// command but does not show that it was done, such as a lock that jams on
+    /// being told to lock. Give it to <see cref="PublishStatePartialAsync"/>.
+    /// homeCore then says who was behind the change, and goes on waiting for the
+    /// command.
+    /// </summary>
+    public static JsonObject AskedByCommand(JsonObject change)
+    {
+        var who = (JsonObject)change.DeepClone();
+        who.Remove("correlation_id");
+        return who;
+    }
+
+    /// <summary>
+    /// Who asked for <paramref name="command"/>, for a report that follows from
+    /// it, and whether the report can show that it was done: the command's ids
+    /// are in the change only then.
+    /// </summary>
+    private (JsonObject Change, bool Done) ChangeReported(
+        string deviceId, JsonElement command, object report, string? fallbackSource)
+    {
+        var change = ChangeFromCommand(command, fallbackSource);
+        if (ShowsItWasDone(command, report)) return (change, true);
+        _logger.LogDebug(
+            "The state plugin {PluginId} publishes for a command to {DeviceId} does not show that it was done, so it goes out without the command's id. homeCore waits for a state that does, or for the command's result",
+            PluginId, deviceId);
+        return (AskedByCommand(change), false);
+    }
+
+    /// <summary>
+    /// Whether a report can be taken as showing that a command was done. Not
+    /// when it says otherwise of something the command set (<c>locked: false</c>
+    /// after a command to lock), nor when it says nothing of any of it (a lock's
+    /// battery level). Judged as homeCore judges a report without an id:
+    /// switches and words must be equal, and a number only has to be there. An
+    /// action names no attribute its report could be held against, so there the
+    /// plugin is believed. The same rules as the Rust SDK's (publisher.rs).
+    /// </summary>
+    private static bool ShowsItWasDone(JsonElement command, object report)
+    {
+        var asked = CommandFields(command);
+        if (asked.Count == 0 || asked.ContainsKey("action")) return true;
+        var said = report is JsonElement element ? element : JsonSerializer.SerializeToElement(report);
+        if (said.ValueKind != JsonValueKind.Object) return true;
+        var any = false;
+        foreach (var (name, want) in asked)
+        {
+            if (!said.TryGetProperty(name, out var got)) continue;
+            any = true;
+            var agrees = want.ValueKind switch
+            {
+                JsonValueKind.True or JsonValueKind.False => got.ValueKind == want.ValueKind,
+                JsonValueKind.String => got.ValueKind == JsonValueKind.String
+                    && string.Equals(got.GetString(), want.GetString(), StringComparison.OrdinalIgnoreCase),
+                JsonValueKind.Null => true,
+                _ => got.ValueKind != JsonValueKind.Null,
+            };
+            if (!agrees) return false;
+        }
+        return any;
+    }
+
     /// <summary><paramref name="payload"/> carrying the command's id in
     /// <c>_hc</c>, so homeCore ties the state to that command.</summary>
     private static object WithCommandId(object payload, JsonElement command)
@@ -2615,7 +3148,10 @@ public sealed class PluginClient : IAsyncDisposable
     /// <summary>Extract _hc.command metadata from an inbound command payload.</summary>
     public static JsonObject? ExtractCommandChange(JsonElement commandPayload)
     {
-        if (commandPayload.TryGetProperty("_hc", out var hc)
+        // TryGetProperty throws for anything that is not an object.
+        if (commandPayload.ValueKind == JsonValueKind.Object
+            && commandPayload.TryGetProperty("_hc", out var hc)
+            && hc.ValueKind == JsonValueKind.Object
             && hc.TryGetProperty("command", out var cmd)
             && cmd.ValueKind == JsonValueKind.Object)
         {
@@ -2645,9 +3181,6 @@ public sealed class PluginClient : IAsyncDisposable
             ["status"] = "error",
             ["error"] = error,
         };
-
-    private static string Escape(string s) =>
-        s.Replace("\\", "\\\\").Replace("\"", "\\\"");
 }
 
 /// <summary>

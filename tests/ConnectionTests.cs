@@ -490,4 +490,40 @@ public class ConnectionTests
         Assert.Equal("c-1", (string?)partial["_hc"]!["command_id"]);
         Assert.Equal("x", (string?)partial["_hc"]!["remove"]![0]);
     }
+
+    /// <summary>
+    /// A lock told to lock that jammed, or reported its battery a moment later,
+    /// confirmed the command: its id went out with any change credited to it.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"locked":true}""", """{"locked":true,"battery_pct":80}""", true)]
+    [InlineData("""{"locked":true}""", """{"battery_pct":80}""", false)]
+    [InlineData("""{"locked":true}""", """{"locked":false,"jammed":true}""", false)]
+    [InlineData("""{"brightness_pct":50}""", """{"brightness_pct":49.8}""", true)]
+    [InlineData("""{"brightness_pct":50}""", """{"brightness_pct":null}""", false)]
+    [InlineData("""{"mode":"Heat"}""", """{"mode":"heat"}""", true)]
+    [InlineData("""{"mode":"heat"}""", """{"mode":"off"}""", false)]
+    [InlineData("""{"on":true,"brightness_pct":50}""", """{"on":true}""", true)]
+    [InlineData("""{"action":"play"}""", """{"playback_state":"playing"}""", true)]
+    [InlineData("{}", """{"on":true}""", true)]
+    public async Task AStateThatDoesNotShowACommandWasDoneGoesWithoutItsId(
+        string command, string report, bool done)
+    {
+        var c = Client("plugin.shows_done");
+        var published = new List<string>();
+        c.PublishSink = (_, p, _) => { published.Add(p); return Task.CompletedTask; };
+        var full = (JsonObject)JsonNode.Parse(command)!;
+        full["_hc"] = JsonNode.Parse(
+            """{"command_id":"c-1","command":{"source":"rule","actor_name":"Night","correlation_id":"run-1"}}""");
+        var cmd = JsonSerializer.SerializeToElement(full);
+        await c.PublishStatePartialForCommandAsync("light.01", JsonNode.Parse(report)!, cmd);
+        await c.PublishStateForCommandAsync("light.01", JsonNode.Parse(report)!, cmd);
+        Assert.Equal(done, (string?)JsonNode.Parse(published[0])!["_hc"]!["command_id"] == "c-1");
+        foreach (var message in published)
+        {
+            var change = JsonNode.Parse(message)!["_hc"]!["change"]!;
+            Assert.Equal(done, (string?)change["correlation_id"] == "run-1");
+            Assert.Equal("Night", (string?)change["actor_name"]);
+        }
+    }
 }

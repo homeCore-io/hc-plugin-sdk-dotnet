@@ -42,7 +42,12 @@ public sealed class StreamContext
     private readonly PluginClient _plugin;
     private readonly Channel<JsonObject> _responses =
         Channel.CreateUnbounded<JsonObject>();
-    private int _terminal;
+    // Whether the stream has ended. _sendLock is held from looking at it until the event is
+    // on its way: a handler may report from several tasks, and a progress that
+    // had passed the look and was sent after the end stayed behind as the
+    // stream's retained frame, with nothing to clear it.
+    private bool _terminal;
+    private readonly object _sendLock = new();
     private volatile bool _canceled;
     private DateTime? _lastTs;
     private readonly object _tsLock = new();
@@ -195,24 +200,30 @@ public sealed class StreamContext
 
     private async Task EmitAsync(JsonObject ev, bool terminal)
     {
-        if (Volatile.Read(ref _terminal) == 1)
-            throw new StreamTerminatedException(
-                $"stream {RequestId} already terminated; cannot emit {ev["stage"]}");
+        Task sending;
+        lock (_sendLock)
+        {
+            if (_terminal)
+                throw new StreamTerminatedException(
+                    $"stream {RequestId} already terminated; cannot emit {ev["stage"]}");
 
-        ev["request_id"] = RequestId;
-        ev["ts"] = NextTs();
-        var json = ev.ToJsonString();
-        // An event too large for the broker is refused here (logged, and
-        // thrown to the action), not sent: it would cost the connection and
-        // the rest of the stream. Before the stream counts as ended, so a
-        // final event that is refused still leaves the SDK's own to be sent.
-        _plugin.CheckFits(Topic, Encoding.UTF8.GetByteCount(json));
+            ev["request_id"] = RequestId;
+            ev["ts"] = NextTs();
+            var json = ev.ToJsonString();
+            // An event too large for the broker is refused here (logged, and
+            // thrown to the action), not sent: it would cost the connection
+            // and the rest of the stream. Before the stream counts as ended,
+            // so a final event that is refused still leaves the SDK's own to
+            // be sent.
+            _plugin.CheckFits(Topic, Encoding.UTF8.GetByteCount(json));
 
-        if (terminal) Volatile.Write(ref _terminal, 1);
+            _terminal = terminal;
 
-        // Retained, so a UI that subscribes mid-action sees the latest frame
-        // rather than an empty screen until the next one.
-        await _plugin.PublishRawInternalAsync(Topic, json, retain: true);
+            // Retained, so a UI that subscribes mid-action sees the latest
+            // frame rather than an empty screen until the next one.
+            sending = _plugin.PublishRawInternalAsync(Topic, json, retain: true);
+        }
+        await sending;
     }
 
     /// <summary>
@@ -251,7 +262,13 @@ public sealed class StreamContext
     /// </remarks>
     internal async Task FinalizeAsync(Exception? error)
     {
-        if (Interlocked.CompareExchange(ref _terminal, 1, 0) == 0)
+        bool ended;
+        lock (_sendLock)
+        {
+            ended = _terminal;
+            _terminal = true;
+        }
+        if (!ended)
         {
             var message = error is null
                 ? "plugin dropped stream without emitting a terminal stage"

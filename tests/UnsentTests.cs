@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using HomeCore.PluginSdk;
 using Microsoft.Extensions.Logging.Abstractions;
 using MQTTnet;
@@ -56,22 +57,34 @@ public class UnsentTests
     }
 
     [Fact]
-    public void ARetainedTopicKeepsItsLatestMessageOnly()
+    public async Task ARetainedTopicKeepsItsLatestMessageOnly()
     {
         var line = Line();
-        var old = Msg(line, "dev/state", "old", retain: true);
+        var old = Msg(line, "dev/availability", "old", retain: true);
         var result = Msg(line, "dev/cmd/result", "done");
-        var newer = Msg(line, "dev/state", "new", retain: true);
+        var newer = Msg(line, "dev/availability", "new", retain: true);
         line.Add(newer);
         line.Add(result);
-        line.Add(old); // comes in late: the newer one already replaces it
-        line.Add(Msg(line, "dev/state/partial", "p1"));
-        line.Add(Msg(line, "dev/state/partial", "p2"));
-        line.Add(Msg(line, "dev/state", "newest", retain: true));
+        line.Add(old); // comes in late: in its place, and replaced by the newer
+        line.Add(Msg(line, "dev/availability", "newest", retain: true));
 
-        Assert.Equal(
-            new[] { "dev/cmd/result=done", "dev/state/partial=p1", "dev/state/partial=p2", "dev/state=newest" },
-            Waiting(line));
+        Assert.Equal(new[] { "dev/cmd/result=done", "dev/availability=newest" }, await Drain(line));
+    }
+
+    [Fact]
+    public async Task StepsAreMadeOneToStayBelowTheLimitBeforeAnythingIsDropped()
+    {
+        var line = Line();
+        line.Add(Msg(line, "homecore/events/note", "kept"));
+        const int last = 3 * Unsent.MaxHeld;
+        for (var n = 1; n <= last; n++)
+        {
+            line.Add(Msg(line, "homecore/devices/t/a/state/partial", $"{{\"n\":{n}}}"));
+            Assert.InRange(line.Count, 0, Unsent.MaxHeld);
+        }
+        var sent = await Drain(line);
+        Assert.Equal("homecore/events/note=kept", sent[0]);
+        Assert.Equal($"homecore/devices/t/a/state/partial={{\"n\":{last}}}", sent[^1]);
     }
 
     [Fact]
@@ -80,12 +93,12 @@ public class UnsentTests
         var line = Line();
         line.Add(Msg(line, "dev/availability", "online", retain: true));
         for (var i = 0; i < Unsent.MaxHeld + 10; i++)
-            line.Add(Msg(line, "dev/state/partial", i.ToString()));
+            line.Add(Msg(line, "homecore/events/e", i.ToString()));
 
         var waiting = Waiting(line);
         Assert.Equal(Unsent.MaxHeld, waiting.Count);
         Assert.Equal("dev/availability=online", waiting[0]);
-        Assert.Equal("dev/state/partial=11", waiting[1]);
+        Assert.Equal("homecore/events/e=11", waiting[1]);
     }
 
     [Fact]
@@ -126,6 +139,58 @@ public class UnsentTests
         Assert.True(line.AddIfHolding(Msg(line, "t/b", "2")));
         Assert.Equal(new[] { "t/a=1", "t/b=2" }, await Drain(line));
         Assert.False(line.AddIfHolding(Msg(line, "t/c", "3")));
+    }
+
+    /// <summary>
+    /// A frozen link takes what is sent and says nothing for up to a minute.
+    /// The press in it is as old as it is, not as the failure noticed then.
+    /// </summary>
+    [Theory]
+    [InlineData(3, 2)]
+    [InlineData(60, 1)]
+    public async Task WhatComesBackIsAsOldAsWhenItWasSaid(int ago, int told)
+    {
+        var line = Line();
+        const string topic = "homecore/devices/t/a/state/partial";
+        foreach (var said in new[] { "{\"pushed\":2}", "{\"pushed\":null}" })
+        {
+            var held = Msg(line, topic, said);
+            held.Made -= ago * 1000;
+            held.Sent = 1;
+            line.Add(held);
+        }
+        var sent = await Drain(line);
+        Assert.Equal(told, sent.Count);
+        Assert.Equal(topic + "={\"pushed\":null}", sent[^1]);
+    }
+
+    [Fact]
+    public async Task OneBeingSentIsNotMadeOneWithAnother()
+    {
+        var line = Line();
+        const string topic = "homecore/devices/t/a/state/partial";
+        Unsent.Held Old(string said)
+        {
+            var held = Msg(line, topic, said);
+            held.Made -= 40_000;
+            return held;
+        }
+        line.Add(Old("{\"n\":1}"));
+        var sent = new List<string>();
+        await line.FlushAsync(async h =>
+        {
+            if (sent.Count == 0)
+            {
+                // Made while the first is on the wire, and looked through.
+                line.Add(Old("{\"m\":2}"));
+                for (var i = 0; i < Unsent.MaxHeld; i++)
+                    line.Add(Msg(line, "homecore/devices/t/b/state/partial", $"{{\"i\":{i}}}"));
+            }
+            sent.Add(Encoding.UTF8.GetString(h.Payload));
+            await Task.Yield();
+        }, () => true);
+        Assert.Equal("{\"n\":1}", sent[0]);
+        Assert.Equal("{\"m\":2}", sent[1]);
     }
 
     // ── Against a real broker in this process ─────────────────────────────
@@ -253,8 +318,7 @@ public class UnsentTests
         await client.PublishCommandResultAsync("test.lamp", ok: true, commandId: "c-1");
         await client.PublishStateAsync("test.lamp", new { on = true });
         await client.PublishStatePartialAsync("test.lamp", new { brightness_pct = 40 });
-        // The older state was replaced by the newer one for the same kept topic.
-        Assert.Equal(3, client.UnsentCount);
+        Assert.Equal(4, client.UnsentCount);
 
         await using var second = await Broker.StartAsync(port);
         await Until(() => Volatile.Read(ref connects) == 2, "the reconnect");
@@ -269,6 +333,7 @@ public class UnsentTests
         Assert.Equal(
             new[]
             {
+                "homecore/devices/test/lamp/state",
                 "homecore/devices/test/lamp/cmd/result",
                 "homecore/devices/test/lamp/state",
                 "homecore/devices/test/lamp/state/partial",
@@ -323,6 +388,140 @@ public class UnsentTests
 
         await client.StopAsync();
         await run.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    /// <summary>
+    /// A connection can be dead for a minute before anyone can tell. Each
+    /// publish waited that long, and the loop that made it with it.
+    /// </summary>
+    [Fact]
+    public async Task APluginsLoopGoesOnWhileTheBrokerTakesNothing()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        await using var client = Client(port);
+        var connecting = client.ConnectAsync();
+        var socket = await listener.AcceptSocketAsync();
+        await socket.ReceiveAsync(new byte[4096]);                      // CONNECT
+        await socket.SendAsync(new byte[] { 0x20, 0x02, 0x00, 0x00 }); // CONNACK, and nothing after
+        await connecting;
+        var run = client.RunAsync();
+
+        const int last = 2999;
+        var loop = Task.Run(async () =>
+        {
+            for (var n = 0; n <= last; n++)
+            {
+                await client.PublishStateAsync("test.heater", new { tick = n });
+                await client.PublishStatePartialAsync(
+                    "test.lamp", new Dictionary<string, int> { [n % 2 == 0 ? "even" : "odd"] = n });
+            }
+        });
+        await loop.WaitAsync(TimeSpan.FromSeconds(20));
+
+        // The connection ends, and the broker is back.
+        listener.Stop();
+        socket.Close();
+        await using var second = await Broker.StartAsync(port);
+        await Until(() => second.Seen.Any(m => m.Payload == $"{{\"tick\":{last}}}"), "the newest state");
+        await Until(() => client.UnsentCount == 0, "the line to empty");
+        // The newest as it was said, and all before as what it comes to.
+        var ticks = second.Seen.Where(m => m.Topic == "homecore/devices/test/heater/state")
+            .Select(m => JsonDocument.Parse(m.Payload).RootElement.GetProperty("tick").GetInt32())
+            .Where(n => n > 0).ToList();
+        Assert.Equal(Enumerable.Range(ticks[0], ticks.Count), ticks);
+        Assert.Equal(last, ticks[^1]);
+        var lamp = second.Seen.Where(m => m.Topic == "homecore/devices/test/lamp/state/partial")
+            .Select(m => m.Payload).ToList();
+        Assert.Contains(lamp, p => p.Contains($"\"odd\":{last}", StringComparison.Ordinal));
+        Assert.Contains(lamp, p => p.Contains($"\"even\":{last - 1}", StringComparison.Ordinal));
+
+        await client.StopAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    /// <summary>
+    /// A button press is an attribute set and cleared at once. Made one, every
+    /// press in a connection lost for half a second was lost.
+    /// </summary>
+    [Fact]
+    public async Task WhatHappensWhileTheConnectionIsOutIsTold()
+    {
+        var port = FreePort();
+        var first = await Broker.StartAsync(port);
+        await using var client = Client(port);
+        var disconnects = 0;
+        client.OnDisconnected += () => { Interlocked.Increment(ref disconnects); return Task.CompletedTask; };
+        await client.ConnectAsync();
+        var run = client.RunAsync();
+        await first.DisposeAsync();
+        await Until(() => Volatile.Read(ref disconnects) == 1, "OnDisconnected");
+
+        await client.PublishStatePartialAsync("test.pico", new { pushed = (int?)2 });
+        await client.PublishStatePartialAsync("test.pico", new { pushed = (int?)null });
+        await client.PublishStateAsync("test.leak", new { water_detected = true });
+        await client.PublishStateAsync("test.leak", new { water_detected = false });
+
+        await using var second = await Broker.StartAsync(port);
+        await Until(() => client.UnsentCount == 0, "the line to empty");
+        Assert.Equal(
+            new[]
+            {
+                "{\"pushed\":2}", "{\"pushed\":null}",
+                "{\"water_detected\":true}", "{\"water_detected\":false}",
+            },
+            second.Seen.Where(m => m.Topic.StartsWith("homecore/devices/", StringComparison.Ordinal))
+                .Select(m => m.Payload));
+
+        await client.StopAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    /// <summary>
+    /// Log lines made while the connection is out are what somebody looks for
+    /// after it. They went nowhere but the plugin's own output.
+    /// </summary>
+    [Fact]
+    public async Task LogLinesOfAShortOutageGoOutAfterIt()
+    {
+        var port = FreePort();
+        var first = await Broker.StartAsync(port);
+        await using var client = Client(port);
+        var disconnects = 0;
+        client.OnDisconnected += () => { Interlocked.Increment(ref disconnects); return Task.CompletedTask; };
+        await client.ConnectAsync();
+        client.EnableLogForwarding();
+        var run = client.RunAsync();
+        await first.DisposeAsync();
+        await Until(() => Volatile.Read(ref disconnects) == 1, "OnDisconnected");
+
+        await client.ForwardLogAsync("WARN", "first");
+        await client.PublishStateAsync("test.lamp", new { on = true });
+        await client.ForwardLogAsync("WARN", "second");
+
+        await using var second = await Broker.StartAsync(port);
+        await Until(() => second.Seen.Count(m => m.Topic.EndsWith("/logs", StringComparison.Ordinal)) >= 2, "both lines");
+        var lines = second.Seen.Where(m => m.Topic.EndsWith("/logs", StringComparison.Ordinal))
+            .Select(m => JsonDocument.Parse(m.Payload).RootElement.GetProperty("message").GetString());
+        Assert.Equal(new[] { "first", "second" }, lines);
+
+        await client.StopAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public void OnlyTheNewestLogLinesOfTheLast30SecondsAreHeld()
+    {
+        var held = new HeldLines();
+        held.Add(new byte[] { 1 }, now: 0);
+        held.Add(new byte[] { 2 }, now: 15_000);
+        Assert.Equal(new[] { new byte[] { 2 } }, held.Take(now: 40_000));
+        Assert.Empty(held.Take(now: 40_000));
+        for (var n = 0; n < 2 * HeldLines.MaxLines; n++) held.Add(BitConverter.GetBytes(n), now: 0);
+        var lines = held.Take(now: 0);
+        Assert.Equal(HeldLines.MaxLines, lines.Count);
+        Assert.Equal(2 * HeldLines.MaxLines - 1, BitConverter.ToInt32(lines[^1]));
     }
 
     [Fact]
