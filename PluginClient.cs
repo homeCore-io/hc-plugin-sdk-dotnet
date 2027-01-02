@@ -556,7 +556,10 @@ public sealed class PluginClient : IAsyncDisposable
             .WithTcpServer(_options.EffectiveBrokerHost, _options.EffectiveBrokerPort)
             .WithClientId(_options.PluginId)
             .WithCleanSession(true)
-            .WithKeepAlivePeriod(TimeSpan.FromSeconds(30))
+            // A dead connection is noticed within twice this. Longer than the
+            // 30 s something is news for, and a link that came back on the same
+            // connection would deliver a press from a minute ago.
+            .WithKeepAlivePeriod(TimeSpan.FromSeconds(15))
             // What the broker says for this plugin when its connection ends
             // without a goodbye: the same retained "offline" on its status
             // topic that StopAsync publishes. Without it, a plugin that was
@@ -2906,6 +2909,8 @@ public sealed class PluginClient : IAsyncDisposable
             if (Volatile.Read(ref _stalled) > 0)
             {
                 _unsent.Add(held);
+                // It may have sent what it found, and gone, just before.
+                if (Volatile.Read(ref _stalled) == 0) FlushUnsent();
                 return;
             }
             // Something older is still waiting: behind it, not ahead.

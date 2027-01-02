@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using HomeCore.PluginSdk;
 using Microsoft.Extensions.Logging.Abstractions;
 using MQTTnet;
@@ -56,22 +57,34 @@ public class UnsentTests
     }
 
     [Fact]
-    public void ARetainedTopicKeepsItsLatestMessageOnly()
+    public async Task ARetainedTopicKeepsItsLatestMessageOnly()
     {
         var line = Line();
-        var old = Msg(line, "dev/state", "old", retain: true);
+        var old = Msg(line, "dev/availability", "old", retain: true);
         var result = Msg(line, "dev/cmd/result", "done");
-        var newer = Msg(line, "dev/state", "new", retain: true);
+        var newer = Msg(line, "dev/availability", "new", retain: true);
         line.Add(newer);
         line.Add(result);
-        line.Add(old); // comes in late: the newer one already replaces it
-        line.Add(Msg(line, "dev/state/partial", "p1"));
-        line.Add(Msg(line, "dev/state/partial", "p2"));
-        line.Add(Msg(line, "dev/state", "newest", retain: true));
+        line.Add(old); // comes in late: in its place, and replaced by the newer
+        line.Add(Msg(line, "dev/availability", "newest", retain: true));
 
-        Assert.Equal(
-            new[] { "dev/cmd/result=done", "dev/state/partial=p1", "dev/state/partial=p2", "dev/state=newest" },
-            Waiting(line));
+        Assert.Equal(new[] { "dev/cmd/result=done", "dev/availability=newest" }, await Drain(line));
+    }
+
+    [Fact]
+    public async Task StepsAreMadeOneToStayBelowTheLimitBeforeAnythingIsDropped()
+    {
+        var line = Line();
+        line.Add(Msg(line, "homecore/events/note", "kept"));
+        const int last = 3 * Unsent.MaxHeld;
+        for (var n = 1; n <= last; n++)
+        {
+            line.Add(Msg(line, "homecore/devices/t/a/state/partial", $"{{\"n\":{n}}}"));
+            Assert.InRange(line.Count, 0, Unsent.MaxHeld);
+        }
+        var sent = await Drain(line);
+        Assert.Equal("homecore/events/note=kept", sent[0]);
+        Assert.Equal($"homecore/devices/t/a/state/partial={{\"n\":{last}}}", sent[^1]);
     }
 
     [Fact]
@@ -80,12 +93,12 @@ public class UnsentTests
         var line = Line();
         line.Add(Msg(line, "dev/availability", "online", retain: true));
         for (var i = 0; i < Unsent.MaxHeld + 10; i++)
-            line.Add(Msg(line, "dev/state/partial", i.ToString()));
+            line.Add(Msg(line, "homecore/events/e", i.ToString()));
 
         var waiting = Waiting(line);
         Assert.Equal(Unsent.MaxHeld, waiting.Count);
         Assert.Equal("dev/availability=online", waiting[0]);
-        Assert.Equal("dev/state/partial=11", waiting[1]);
+        Assert.Equal("homecore/events/e=11", waiting[1]);
     }
 
     [Fact]
@@ -128,118 +141,56 @@ public class UnsentTests
         Assert.False(line.AddIfHolding(Msg(line, "t/c", "3")));
     }
 
-    private const string Device = "homecore/devices/t";
-    private const string Plugin = "homecore/plugins/plugin.test";
-
-    /// <summary>What is sent of these, made in this order with no connection.</summary>
-    private static List<string> Kept(params (string Topic, string Payload)[] messages)
+    /// <summary>
+    /// A frozen link takes what is sent and says nothing for up to a minute.
+    /// The press in it is as old as it is, not as the failure noticed then.
+    /// </summary>
+    [Theory]
+    [InlineData(3, 2)]
+    [InlineData(60, 1)]
+    public async Task WhatComesBackIsAsOldAsWhenItWasSaid(int ago, int told)
     {
         var line = Line();
-        foreach (var (topic, payload) in messages)
-            line.Add(Msg(line, topic, payload, retain: topic.EndsWith("/state", StringComparison.Ordinal)));
-        return Waiting(line);
-    }
-
-    [Fact]
-    public void PartialStatesAddUpAndAWholeOneTakesTheirPlace()
-    {
-        Assert.Equal(
-            new[]
-            {
-                $"{Device}/a/state/partial={{\"on\":true,\"level\":4,\"color\":null}}",
-                $"{Device}/b/state={{\"whole\":true}}",
-                $"{Device}/b/state/partial={{\"since\":2}}",
-            },
-            Kept(
-                ($"{Device}/a/state/partial", "{\"on\":true,\"level\":3}"),
-                ($"{Device}/b/state/partial", "{\"old\":1}"),
-                ($"{Device}/a/state/partial", "{\"level\":4,\"color\":null}"),
-                ($"{Device}/b/state", "{\"whole\":true}"),
-                ($"{Device}/b/state/partial", "{\"since\":2}")));
-    }
-
-    [Fact]
-    public void WhatPartialsRemoveAddsUpAndOldIdsAreNotPutOnNewerChanges()
-    {
-        const string command = "{\"on\":true,\"correlation_id\":\"r\",\"_hc\":{\"command_id\":\"c\",\"remove\":[\"x\",\"y\",\"z\"]}}";
-        const string after = "{\"y\":1,\"_hc\":{\"change\":{\"kind\":\"physical\"},\"remove\":[\"on\",\"w\"]}}";
-        var topic = $"{Device}/a/state/partial";
-        Assert.Equal(
-            new[] { topic + "={\"y\":1,\"_hc\":{\"change\":{\"kind\":\"physical\"},\"remove\":[\"x\",\"z\",\"on\",\"w\"]}}" },
-            Kept((topic, command), (topic, after)));
-        Assert.Equal(new[] { $"{topic}={command}" }, Kept((topic, command)));
-        // These do not add up: each is sent.
-        Assert.Equal(2, Kept((topic, "[1]"), (topic, "{\"n\":2}")).Count);
-        var big = new string('x', 200 * 1024);
-        Assert.Equal(2, Kept((topic, $"{{\"k\":\"{big}\"}}"), (topic, $"{{\"l\":\"{big}\"}}")).Count);
-    }
-
-    [Fact]
-    public void ADeviceIsRegisteredOnceBeforeWhatItSaysAndLearnedStateAddsUp()
-    {
-        const string old = "{\"device_id\":\"t.a\",\"name\":\"Old\"}";
-        const string now = "{\"device_id\":\"t.a\",\"name\":\"New\"}";
-        const string gone = "{\"device_id\":\"t.a\"}";
-        Assert.Equal(
-            new[] { $"{Plugin}/register={now}", $"{Device}/a/state={{}}" },
-            Kept(($"{Plugin}/register", old), ($"{Device}/a/state", "{}"), ($"{Plugin}/register", now)));
-        Assert.Equal(
-            new[] { $"{Plugin}/unregister={gone}", $"{Plugin}/register={now}" },
-            Kept(($"{Plugin}/register", old), ($"{Plugin}/unregister", gone), ($"{Plugin}/register", now)));
-        Assert.Equal(
-            new[] { $"{Plugin}/state/set={{\"key\":\"k\",\"old\":null}}" },
-            Kept(($"{Plugin}/state/set", "{\"key\":\"k\",\"old\":1}"), ($"{Plugin}/state/set", "{\"old\":null}")));
-    }
-
-    [Fact]
-    public void WhatComesInLateIsAddedUnderWhatIsNewer()
-    {
-        var line = Line();
-        var topic = $"{Device}/a/state/partial";
-        var older = Msg(line, topic, "{\"on\":true,\"n\":1}");
-        var newer = Msg(line, topic, "{\"n\":2}");
-        line.Add(newer);
-        line.Add(older); // it failed on the wire, after the newer was made
-        Assert.Equal(new[] { topic + "={\"on\":true,\"n\":2}" }, Waiting(line));
-        // And one that a whole state has replaced since is not held at all.
-        older = Msg(line, topic, "{\"n\":3}");
-        line.Add(Msg(line, $"{Device}/a/state", "{}", retain: true));
-        line.Add(older);
-        Assert.Equal(new[] { $"{Device}/a/state={{}}" }, Waiting(line));
-    }
-
-    [Fact]
-    public async Task APartialStateBeingSentIsNotAddedTo()
-    {
-        var line = Line();
-        var topic = $"{Device}/a/state/partial";
-        line.Add(Msg(line, topic, "{\"n\":1}"));
-        var sent = new List<string>();
-        await line.FlushAsync(h =>
+        const string topic = "homecore/devices/t/a/state/partial";
+        foreach (var said in new[] { "{\"pushed\":2}", "{\"pushed\":null}" })
         {
-            // Made while the first is on the wire.
-            if (sent.Count == 0) line.Add(Msg(line, topic, "{\"m\":2}"));
-            sent.Add(Encoding.UTF8.GetString(h.Payload));
-            return Task.CompletedTask;
-        }, () => true);
-        Assert.Equal(new[] { "{\"n\":1}", "{\"m\":2}" }, sent);
+            var held = Msg(line, topic, said);
+            held.Made -= ago * 1000;
+            held.Sent = 1;
+            line.Add(held);
+        }
+        var sent = await Drain(line);
+        Assert.Equal(told, sent.Count);
+        Assert.Equal(topic + "={\"pushed\":null}", sent[^1]);
     }
 
     [Fact]
-    public async Task WhatWasForTheMomentIsNotSentMuchLater()
+    public async Task OneBeingSentIsNotMadeOneWithAnother()
     {
         var line = Line();
-        var then = Environment.TickCount64 - 600_000;
-        Unsent.Held Old(string topic, bool retain = false) =>
-            new(line.NextSeq(), topic, Encoding.UTF8.GetBytes("{}"), retain) { Made = then };
-        line.Add(Old("homecore/events/device_button"));
-        line.Add(Old($"{Device}/a/cmd/result"));
-        line.Add(Old($"{Device}/a/state", retain: true));
-        line.Add(Old($"{Device}/a/state/partial"));
-        line.Add(Msg(line, "homecore/events/device_button", "now"));
-        Assert.Equal(
-            new[] { $"{Device}/a/state={{}}", $"{Device}/a/state/partial={{}}", "homecore/events/device_button=now" },
-            await Drain(line));
+        const string topic = "homecore/devices/t/a/state/partial";
+        Unsent.Held Old(string said)
+        {
+            var held = Msg(line, topic, said);
+            held.Made -= 40_000;
+            return held;
+        }
+        line.Add(Old("{\"n\":1}"));
+        var sent = new List<string>();
+        await line.FlushAsync(async h =>
+        {
+            if (sent.Count == 0)
+            {
+                // Made while the first is on the wire, and looked through.
+                line.Add(Old("{\"m\":2}"));
+                for (var i = 0; i < Unsent.MaxHeld; i++)
+                    line.Add(Msg(line, "homecore/devices/t/b/state/partial", $"{{\"i\":{i}}}"));
+            }
+            sent.Add(Encoding.UTF8.GetString(h.Payload));
+            await Task.Yield();
+        }, () => true);
+        Assert.Equal("{\"n\":1}", sent[0]);
+        Assert.Equal("{\"m\":2}", sent[1]);
     }
 
     // ── Against a real broker in this process ─────────────────────────────
@@ -367,8 +318,7 @@ public class UnsentTests
         await client.PublishCommandResultAsync("test.lamp", ok: true, commandId: "c-1");
         await client.PublishStateAsync("test.lamp", new { on = true });
         await client.PublishStatePartialAsync("test.lamp", new { brightness_pct = 40 });
-        // The older state was replaced by the newer one for the same kept topic.
-        Assert.Equal(3, client.UnsentCount);
+        Assert.Equal(4, client.UnsentCount);
 
         await using var second = await Broker.StartAsync(port);
         await Until(() => Volatile.Read(ref connects) == 2, "the reconnect");
@@ -383,6 +333,7 @@ public class UnsentTests
         Assert.Equal(
             new[]
             {
+                "homecore/devices/test/lamp/state",
                 "homecore/devices/test/lamp/cmd/result",
                 "homecore/devices/test/lamp/state",
                 "homecore/devices/test/lamp/state/partial",
@@ -475,10 +426,53 @@ public class UnsentTests
         await using var second = await Broker.StartAsync(port);
         await Until(() => second.Seen.Any(m => m.Payload == $"{{\"tick\":{last}}}"), "the newest state");
         await Until(() => client.UnsentCount == 0, "the line to empty");
-        var lamp = second.Seen.Last(m => m.Topic == "homecore/devices/test/lamp/state/partial").Payload;
-        Assert.Contains($"\"odd\":{last}", lamp);
-        Assert.Contains($"\"even\":{last - 1}", lamp);
-        Assert.Equal(1, second.Seen.Count(m => m.Topic == "homecore/devices/test/heater/state"));
+        // The newest as it was said, and all before as what it comes to.
+        var ticks = second.Seen.Where(m => m.Topic == "homecore/devices/test/heater/state")
+            .Select(m => JsonDocument.Parse(m.Payload).RootElement.GetProperty("tick").GetInt32())
+            .Where(n => n > 0).ToList();
+        Assert.Equal(Enumerable.Range(ticks[0], ticks.Count), ticks);
+        Assert.Equal(last, ticks[^1]);
+        var lamp = second.Seen.Where(m => m.Topic == "homecore/devices/test/lamp/state/partial")
+            .Select(m => m.Payload).ToList();
+        Assert.Contains(lamp, p => p.Contains($"\"odd\":{last}", StringComparison.Ordinal));
+        Assert.Contains(lamp, p => p.Contains($"\"even\":{last - 1}", StringComparison.Ordinal));
+
+        await client.StopAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    /// <summary>
+    /// A button press is an attribute set and cleared at once. Made one, every
+    /// press in a connection lost for half a second was lost.
+    /// </summary>
+    [Fact]
+    public async Task WhatHappensWhileTheConnectionIsOutIsTold()
+    {
+        var port = FreePort();
+        var first = await Broker.StartAsync(port);
+        await using var client = Client(port);
+        var disconnects = 0;
+        client.OnDisconnected += () => { Interlocked.Increment(ref disconnects); return Task.CompletedTask; };
+        await client.ConnectAsync();
+        var run = client.RunAsync();
+        await first.DisposeAsync();
+        await Until(() => Volatile.Read(ref disconnects) == 1, "OnDisconnected");
+
+        await client.PublishStatePartialAsync("test.pico", new { pushed = (int?)2 });
+        await client.PublishStatePartialAsync("test.pico", new { pushed = (int?)null });
+        await client.PublishStateAsync("test.leak", new { water_detected = true });
+        await client.PublishStateAsync("test.leak", new { water_detected = false });
+
+        await using var second = await Broker.StartAsync(port);
+        await Until(() => client.UnsentCount == 0, "the line to empty");
+        Assert.Equal(
+            new[]
+            {
+                "{\"pushed\":2}", "{\"pushed\":null}",
+                "{\"water_detected\":true}", "{\"water_detected\":false}",
+            },
+            second.Seen.Where(m => m.Topic.StartsWith("homecore/devices/", StringComparison.Ordinal))
+                .Select(m => m.Payload));
 
         await client.StopAsync();
         await run.WaitAsync(TimeSpan.FromSeconds(2));
