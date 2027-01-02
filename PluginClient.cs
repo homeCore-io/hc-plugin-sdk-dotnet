@@ -722,6 +722,7 @@ public sealed class PluginClient : IAsyncDisposable
     public Task PublishStateAsync(string deviceId, object state, JsonObject? change = null)
     {
         var payload = WithChangeMetadata(state, change);
+        SayIfBroughtOnline(deviceId);
         return PublishAsync(DeviceIds.DeviceTopic(deviceId, "state"), payload, retain: true);
     }
 
@@ -733,6 +734,7 @@ public sealed class PluginClient : IAsyncDisposable
     public Task PublishStatePartialAsync(string deviceId, object patch, JsonObject? change = null)
     {
         var payload = WithChangeMetadata(patch, change);
+        SayIfBroughtOnline(deviceId);
         return PublishAsync(DeviceIds.DeviceTopic(deviceId, "state/partial"), payload, retain: false);
     }
 
@@ -748,20 +750,43 @@ public sealed class PluginClient : IAsyncDisposable
     public Task PublishStatePartialForCommandAsync(
         string deviceId, object patch, JsonElement commandPayload, string? fallbackSource = null)
     {
-        var change = ChangeFromCommand(commandPayload, fallbackSource);
-        // Carries the command's id, so homeCore confirms that command.
-        var payload = WithCommandId(WithChangeMetadata(patch, change), commandPayload);
+        var (change, done) = ChangeReported(deviceId, commandPayload, patch, fallbackSource);
+        var payload = WithChangeMetadata(patch, change);
+        if (done) payload = WithCommandId(payload, commandPayload);
+        SayIfBroughtOnline(deviceId);
         return PublishAsync(DeviceIds.DeviceTopic(deviceId, "state/partial"), payload, retain: false);
     }
 
     // ── Availability ──────────────────────────────────────────────────────
 
     /// <summary>Publish device availability (retained).</summary>
-    public Task PublishAvailabilityAsync(string deviceId, bool online) =>
-        PublishRawAsync(
-            DeviceIds.DeviceTopic(deviceId, "availability"),
-            online ? "online" : "offline",
-            retain: true);
+    /// <remarks>
+    /// homeCore takes any state published for a device as a sign of life, and
+    /// shows the device online from then on. So a device that is to read offline
+    /// with new values gets its state first and its offline after it.
+    /// </remarks>
+    public Task PublishAvailabilityAsync(string deviceId, bool online)
+    {
+        var topic = DeviceIds.DeviceTopic(deviceId, "availability");
+        if (online) _saidOffline.TryRemove(deviceId, out _);
+        else _saidOffline[deviceId] = true;
+        return PublishRawAsync(topic, online ? "online" : "offline", retain: true);
+    }
+
+    /// <summary>Devices last said to be offline.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _saidOffline = new();
+
+    /// <summary>
+    /// A state is published for a device this plugin last called offline. Said
+    /// once for each time it went offline.
+    /// </summary>
+    private void SayIfBroughtOnline(string deviceId)
+    {
+        if (_saidOffline.TryRemove(deviceId, out _))
+            _logger.LogDebug(
+                "Plugin {PluginId} publishes a state for {DeviceId}, which it last said is offline: homeCore shows it online from here on, though the broker still keeps its offline. Publish its availability after the state, whichever it is",
+                PluginId, deviceId);
+    }
 
     // ── Command Results ───────────────────────────────────────────────────
 

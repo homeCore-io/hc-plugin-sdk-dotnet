@@ -29,6 +29,11 @@ public class CommandTests
             lock (_lines) _lines.Add((logLevel, formatter(state, exception)));
         }
 
+        public List<string> All
+        {
+            get { lock (_lines) return _lines.Select(l => l.Text).ToList(); }
+        }
+
         public List<string> Warnings
         {
             get { lock (_lines) return _lines.Where(l => l.Level >= LogLevel.Warning).Select(l => l.Text).ToList(); }
@@ -276,5 +281,30 @@ public class CommandTests
         var client = new PluginClient(new PluginOptions { PluginId = "plugin.test" });
         var change = client.ChangeFromCommand(JsonDocument.Parse(command).RootElement);
         Assert.Equal("homecore", change["kind"]!.GetValue<string>());
+    }
+
+    /// <summary>
+    /// homeCore takes a state as a sign of life: one published for a device
+    /// just called offline had it read online, with nothing to say why.
+    /// </summary>
+    [Fact]
+    public async Task AStateThatMakesAnOfflineDeviceReadOnlineIsSaidOnce()
+    {
+        var log = new Lines();
+        var c = new PluginClient(new PluginOptions { PluginId = "plugin.brought_online" }, log)
+        {
+            PublishSink = (_, _, _) => Task.CompletedTask,
+        };
+        int Said() => log.All.Count(l => l.Contains("last said is offline"));
+        await c.PublishAvailabilityAsync("light.01", false);
+        await c.PublishStateAsync("light.02", new { on = true });
+        Assert.Equal(0, Said());
+        await c.PublishStatePartialAsync("light.01", new { on = true });
+        await c.PublishStateAsync("light.01", new { on = true });
+        Assert.Equal(1, Said());
+        await c.PublishAvailabilityAsync("light.01", false);
+        await c.PublishAvailabilityAsync("light.01", true);
+        await c.PublishStateAsync("light.01", new { on = true });
+        Assert.Equal(1, Said());
     }
 }
