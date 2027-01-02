@@ -660,6 +660,9 @@ public sealed class PluginClient : IAsyncDisposable
         // The set of devices changed while there was no connection: say the
         // new count now rather than at the next regular heartbeat.
         if (_deviceBeatOwed) await SendDeviceBeatAsync();
+
+        // After all the rest: what was logged while it was away.
+        await SendHeldLinesAsync();
     }
 
     /// <summary>
@@ -1639,6 +1642,8 @@ public sealed class PluginClient : IAsyncDisposable
                 "Plugin {PluginId} reconnected, but subscribing to its topics again or republishing failed: {Error}. Some commands or settings may not reach it until the next reconnect",
                 PluginId, ex.Message);
         }
+        // Also when a hook of the plugin's threw.
+        await SendHeldLinesAsync();
         _ = BeatAgainSoonAsync();
         // Dropped again before the flag was cleared, when no disconnect
         // started a loop of its own.
@@ -2729,7 +2734,6 @@ public sealed class PluginClient : IAsyncDisposable
     {
         if (!_logForwardEnabled) return;
         if (LogForwarding.ParseLevel(level) < _logForwardMinLevel) return;
-        if (!_mqtt.IsConnected) return;
 
         var line = new JsonObject
         {
@@ -2742,12 +2746,33 @@ public sealed class PluginClient : IAsyncDisposable
         // send an empty object.
         if (fields is not null) line["fields"] = fields;
 
+        byte[] bytes;
+        try { bytes = LogLineThatFits($"homecore/plugins/{PluginId}/logs", line); }
+        catch { return; } // Never let logging take down the caller.
+        await SendLogLineAsync(bytes);
+    }
+
+    /// <summary>Log lines made while there is no connection.</summary>
+    private readonly HeldLines _heldLines = new();
+
+    /// <summary>Send what was logged while there was no connection.</summary>
+    private async Task SendHeldLinesAsync()
+    {
+        foreach (var line in _heldLines.Take(Environment.TickCount64)) await SendLogLineAsync(line);
+    }
+
+    private async Task SendLogLineAsync(byte[] line)
+    {
+        if (!_mqtt.IsConnected)
+        {
+            _heldLines.Add(line, Environment.TickCount64);
+            return;
+        }
         try
         {
-            var topic = $"homecore/plugins/{PluginId}/logs";
             var msg = new MqttApplicationMessageBuilder()
-                .WithTopic(topic)
-                .WithPayload(LogLineThatFits(topic, line))
+                .WithTopic($"homecore/plugins/{PluginId}/logs")
+                .WithPayload(line)
                 .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtMostOnce)
                 .WithRetainFlag(false)
                 .Build();

@@ -256,8 +256,8 @@ its end. A command's result or an event is not sent once it is 30 seconds old. O
 other retained topics (availability, alerts) the latest is sent. A publish waits for the broker's answer for a second at most; after that the
 plugin goes on, and the SDK sees to it. At most 1024 are held
 (the oldest go first, and the log says so), and a message that fails 3 times
-on the wire is dropped and logged. Heartbeats and forwarded log lines are not
-held. Messages still held when the plugin stops are not sent.
+on the wire is dropped and logged. Of the forwarded log lines the newest 200 of
+the last 30 seconds are sent, after all the rest. Heartbeats are not held. Messages still held when the plugin stops are not sent.
 
 A message larger than homeCore's broker accepts (`PluginClient.MaxPublishBytes`,
 256 KiB with its topic) is not sent: the publish throws

@@ -478,6 +478,52 @@ public class UnsentTests
         await run.WaitAsync(TimeSpan.FromSeconds(2));
     }
 
+    /// <summary>
+    /// Log lines made while the connection is out are what somebody looks for
+    /// after it. They went nowhere but the plugin's own output.
+    /// </summary>
+    [Fact]
+    public async Task LogLinesOfAShortOutageGoOutAfterIt()
+    {
+        var port = FreePort();
+        var first = await Broker.StartAsync(port);
+        await using var client = Client(port);
+        var disconnects = 0;
+        client.OnDisconnected += () => { Interlocked.Increment(ref disconnects); return Task.CompletedTask; };
+        await client.ConnectAsync();
+        client.EnableLogForwarding();
+        var run = client.RunAsync();
+        await first.DisposeAsync();
+        await Until(() => Volatile.Read(ref disconnects) == 1, "OnDisconnected");
+
+        await client.ForwardLogAsync("WARN", "first");
+        await client.PublishStateAsync("test.lamp", new { on = true });
+        await client.ForwardLogAsync("WARN", "second");
+
+        await using var second = await Broker.StartAsync(port);
+        await Until(() => second.Seen.Count(m => m.Topic.EndsWith("/logs", StringComparison.Ordinal)) >= 2, "both lines");
+        var lines = second.Seen.Where(m => m.Topic.EndsWith("/logs", StringComparison.Ordinal))
+            .Select(m => JsonDocument.Parse(m.Payload).RootElement.GetProperty("message").GetString());
+        Assert.Equal(new[] { "first", "second" }, lines);
+
+        await client.StopAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Fact]
+    public void OnlyTheNewestLogLinesOfTheLast30SecondsAreHeld()
+    {
+        var held = new HeldLines();
+        held.Add(new byte[] { 1 }, now: 0);
+        held.Add(new byte[] { 2 }, now: 15_000);
+        Assert.Equal(new[] { new byte[] { 2 } }, held.Take(now: 40_000));
+        Assert.Empty(held.Take(now: 40_000));
+        for (var n = 0; n < 2 * HeldLines.MaxLines; n++) held.Add(BitConverter.GetBytes(n), now: 0);
+        var lines = held.Take(now: 0);
+        Assert.Equal(HeldLines.MaxLines, lines.Count);
+        Assert.Equal(2 * HeldLines.MaxLines - 1, BitConverter.ToInt32(lines[^1]));
+    }
+
     [Fact]
     public async Task APublishBeforeTheFirstConnectStillThrows()
     {
