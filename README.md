@@ -243,7 +243,8 @@ and Node.js SDKs do:
    management topic, says your alerts and manifest again, and fires
    `OnConnected`, so the plugin registers its devices and calls
    `EnableManagementAsync` as it did the first time. That replaces the
-   heartbeat loop, so there is still exactly one.
+   heartbeat loop, so there is still exactly one. With management on, a
+   heartbeat a second later says the plugin is back.
 
 What the connection failed with is not lost. A publish made while there is no
 connection, or sent and not yet acknowledged when it failed, goes out on the
@@ -332,7 +333,24 @@ client.SetDiagnostics(new JsonObject { ["bridges_reachable"] = 2 }); // replaces
 
 **Dropped commands.** Call `client.DroppedCommand()` wherever you throw a
 command away (a full queue, a device that isn't ready). The SDK counts one
-itself when an `OnCommand` handler throws; it logs the exception and carries on.
+itself when an `OnCommand` handler throws; it logs the exception, tells homeCore
+the command failed (code `internal`) and carries on.
+
+**Commands you never see.** Some are not handed to `OnCommand`, each with a
+warning in the log:
+
+- a *retained* one. The broker sends it again whenever the plugin subscribes,
+  so it would run at every reconnect. homeCore never sends one; whoever did
+  should clear the topic with an empty retained message.
+- one that is not JSON.
+- one that arrives once the plugin is stopping. homeCore is told it failed,
+  code `stopping`.
+
+**Keep handlers quick.** The plugin hears one message at a time: until
+`OnCommand` or `OnState` has finished, the next waits. Hand slow work to a task
+of its own. A handler that takes over a second is said in the log, once for
+each kind. Actions and `OnSetConfig` run on tasks of their own, so they can run
+at the same time as a command.
 
 **Command results.** Once you have acted on a command, you can say how it
 went: `ok: false` marks the command failed and shows your message to the
